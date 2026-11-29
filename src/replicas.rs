@@ -24,6 +24,27 @@ const MONGO_REPLSET: &str = "cp /etc/tugport/mongo-keyfile /tmp/tugport-keyfile 
     && (chown mongodb:mongodb /tmp/tugport-keyfile 2>/dev/null || chown 999:999 /tmp/tugport-keyfile) \
     && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/tugport-keyfile --bind_ip_all";
 
+/// Left on the primary's volume while it becomes a replica set; its start script clears it.
+const MONGO_INITIATE: &str = "/data/db/.tugport-initiate";
+
+/// A primary's start script: it starts the set itself while it isn't started yet, so a
+/// restart that cuts Tugport's setup short can't leave the primary unwritable. Only on the
+/// volume Tugport marked: a primary whose volume was lost waits to take the set back from its
+/// replicas rather than start an empty one. Replicas keep the plain script; they must wait to
+/// be added to the primary's set.
+fn mongo_primary(name: &str) -> String {
+    let init = mongo_shell(&format!("rs.initiate({{_id: \"rs0\", members: [{{_id: 0, host: \"{name}:27017\"}}]}}).ok"));
+    format!(
+        r#"if [ -e {MONGO_INITIATE} ]; then (while :; do
+  s=$(mongosh --quiet --eval 'h = db.hello(); h.setName ? "set" : h.isreplicaset ? "new" : "wait"' 2>/dev/null)
+  [ "$s" = set ] && rm -f {MONGO_INITIATE} && break
+  [ "$s" = new ] && {init}
+  sleep 2
+done) & fi
+{MONGO_REPLSET}"#
+    )
+}
+
 const PG_REPLICA: &str = r#"set -e
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
   mkdir -p "$PGDATA" && chown -R postgres:postgres "$PGDATA" && chmod 700 "$PGDATA"
@@ -188,18 +209,27 @@ async fn prepare_primary(app: &AppState, p: &Service, eng: Engine) -> Result<()>
             if set.trim() == "rs0" {
                 return Ok(());
             }
+            // A saved set config means the set exists but isn't served (still starting, or run
+            // without --replSet): never start another one, and never send anyone to promote.
+            let saved = run(app, &c, &mongo_shell("db.getSiblingDB(\"local\").system.replset.countDocuments()")).await?;
+            if saved.trim() != "0" {
+                bail!("{} has a replica set it isn't serving yet (it may still be starting, or it runs without its replica-set start command); retry in a moment", p.name);
+            }
+            // Its replicas hold the set (it lost its volume): a new one would split them off.
+            if !of(app, &p.id)?.is_empty() {
+                bail!("{} has replicas but no replica set; start a replica that is in the set, or promote one (it may hold the only copy of the data)", p.name);
+            }
             tracing::info!("making {}/{} a replica set (a short restart)", p.project, p.name);
             let key = crate::crypto::b64(&rand::random::<[u8; 512]>());
             store::set_file(app, &p.id, KEYFILE, Some(&key))?;
+            run(app, &c, &format!("touch {MONGO_INITIATE}")).await.context("marking the primary's volume")?;
             let mut s = p.clone();
-            s.spec.entrypoint = Some(vec!["sh".into(), "-c".into(), MONGO_REPLSET.into()]);
+            s.spec.entrypoint = Some(vec!["sh".into(), "-c".into(), mongo_primary(&s.name)]);
             s.spec.command = None;
             store::save_spec(app, &s.id, &s.spec)?;
             redeploy(app, &s, "replication").await?;
             let c = runtime::running_replica(app, &s).await?;
-            let init = format!("rs.initiate({{_id: \"rs0\", members: [{{_id: 0, host: \"{}:27017\"}}]}}).ok", s.name);
-            run(app, &c, &mongo_shell(&init)).await.context("starting the replica set")?;
-            until(app, &c, &mongo_shell("db.hello().isWritablePrimary"), "true", Duration::from_secs(60)).await?;
+            until(app, &c, &mongo_shell("db.hello().isWritablePrimary"), "true", Duration::from_secs(120)).await.context("starting the replica set (the primary's log says why)")?;
         }
     }
     Ok(())
@@ -582,6 +612,23 @@ mod tests {
             mongo_shell(&mongo_remove("mg-replica-1")),
             r#"mongosh --quiet -u "${MONGO_INITDB_ROOT_USERNAME:-$MONGO_USER}" -p "${MONGO_INITDB_ROOT_PASSWORD:-$MONGO_PASSWORD}" --authenticationDatabase admin --eval '!rs.conf().members.some(m => m.host == "mg-replica-1:27017") || rs.remove("mg-replica-1:27017").ok'"#
         );
+    }
+
+    #[test]
+    fn only_a_mongo_primary_starts_its_set() {
+        let script = mongo_primary("mg");
+        assert!(script.contains(r#"host: "mg:27017""#) && script.ends_with(MONGO_REPLSET), "{script}");
+        // Only on the volume Tugport marked: a wiped primary must never start an empty set.
+        assert!(script.starts_with(&format!("if [ -e {MONGO_INITIATE} ]; then")), "{script}");
+        let parsed = std::process::Command::new("sh").args(["-n", "-c", &script]).status().map(|s| s.success());
+        assert!(parsed.is_ok_and(|ok| ok), "the script must parse: {script}");
+        let mut spec: ServiceSpec = serde_json::from_str(r#"{"database": {"engine": "mongo"}}"#).unwrap();
+        spec.entrypoint = Some(vec!["sh".into(), "-c".into(), script]);
+        let primary = Service { id: "p".into(), project_id: "p".into(), project: "shop".into(), name: "mg".into(), kind: "database".into(), spec, created_at: 0, updated_at: 0 };
+        let db = database(&primary).unwrap().clone();
+        let replica = replica_spec(&primary, db, "mg-replica-1", "mongo:8", Placement::default());
+        let entry = replica.entrypoint.unwrap().join(" ");
+        assert!(!entry.contains("rs.initiate"), "a replica waits to be added: {entry}");
     }
 
     #[test]

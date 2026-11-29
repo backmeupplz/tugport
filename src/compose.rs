@@ -13,7 +13,9 @@ use crate::model::Source;
 use crate::runtime;
 use crate::store::{self, Service};
 use anyhow::{Context, Result, anyhow, bail};
+use ipnet::IpNet;
 use serde_yaml::{Mapping, Value};
+use std::collections::HashMap;
 use tokio::process::Command;
 
 pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> Result<()> {
@@ -29,9 +31,7 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) ->
     };
     let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let network = runtime::ensure_network(app, &s.project).await?;
-    let rewritten = rewrite(&text, s, &d.id, &network)?;
     let generated = dir.join(".tugport-compose.yml");
-    std::fs::write(&generated, rewritten)?;
 
     let env = store::resolved_env(app, s)?;
     // Interpolation reads the stack's own .env only, never files named by COMPOSE_ENV_FILES.
@@ -44,6 +44,9 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) ->
         c.envs(crate::proc::tool_env(&env));
         c
     };
+    let render = async || rewrite(&text, s, &d.id, &network, &runtime::networks(&app.docker).await?);
+    let mut yaml = render().await?;
+    std::fs::write(&generated, &yaml)?;
     log.line("Pulling images");
     crate::proc::run_streamed(compose(&["pull", "--ignore-buildable", "--quiet"]), &|l| log.line(l)).await?;
     if d.no_cache {
@@ -51,16 +54,32 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) ->
         crate::proc::run_streamed(compose(&["build", "--no-cache", "--pull"]), &|l| log.line(l)).await.context("the build failed")?;
     }
     log.line("Starting the stack");
-    crate::proc::run_streamed(compose(&["up", "-d", "--build", "--remove-orphans", "--wait", "--wait-timeout", "300"]), &|l| log.line(l))
-        .await
-        .context("the stack did not become healthy")?;
+    let line = |l: &str| log.line(l);
+    let up = || crate::proc::run_streamed(compose(&["up", "-d", "--build", "--remove-orphans", "--wait", "--wait-timeout", "300"]), &line);
+    let mut res = up().await;
+    for _ in 0..3 {
+        // Another network took a subnet picked for one of the stack's new networks meanwhile. If a
+        // fresh pick writes the same file, the clash is with a subnet the stack pins itself.
+        if !res.as_ref().is_err_and(|e| e.to_string().contains("Pool overlaps")) {
+            break;
+        }
+        let Ok(again) = render().await else { break };
+        if again == yaml {
+            break;
+        }
+        log.line("A subnet picked for the stack's networks was taken meanwhile, picking another");
+        std::fs::write(&generated, &again)?;
+        yaml = again;
+        res = up().await;
+    }
+    res.context("the stack did not become healthy")?;
     runtime::set_live_deploy(app, &s.id, &d.id)?;
     crate::proxy::reload(app);
     Ok(())
 }
 
 /// Add Tugport labels, the project network and log limits to every compose service.
-fn rewrite(text: &str, s: &Service, deploy_id: &str, network: &str) -> Result<String> {
+fn rewrite(text: &str, s: &Service, deploy_id: &str, network: &str, nets: &HashMap<String, Vec<IpNet>>) -> Result<String> {
     let mut doc = parse(text)?;
     if !s.spec.privileged {
         check_untrusted(&doc)?;
@@ -104,7 +123,60 @@ fn rewrite(text: &str, s: &Service, deploy_id: &str, network: &str) -> Result<St
     if let Value::Mapping(m) = networks {
         m.insert(network.into(), Value::Mapping(Mapping::from_iter([("external".into(), Value::Bool(true))])));
     }
+    pin_subnets(&mut doc, &s.slug(), nets)?;
     Ok(serde_yaml::to_string(&doc)?)
+}
+
+/// Give the stack's own bridges a subnet from Tugport's pool, since Docker's default pools hold
+/// only about 30 bridges. Compose recreates a network whose config changed, so one that exists
+/// keeps what it was created with: its subnet from the pool, or nothing if it predates this.
+fn pin_subnets(doc: &mut Value, project: &str, nets: &HashMap<String, Vec<IpNet>>) -> Result<()> {
+    let mut used: Vec<IpNet> = nets.values().flatten().copied().collect();
+    let uses_default = |svc: &Value| {
+        svc.get("network_mode").is_none()
+            && match svc.get("networks").map(plain) {
+                None | Some(Value::Null) => true,
+                Some(Value::Mapping(m)) => m.is_empty() || m.contains_key("default"),
+                Some(v) => list(v).is_empty() || list(v).iter().any(|n| n.as_str() == Some("default")),
+            }
+    };
+    let on_default = doc.get("services").and_then(Value::as_mapping).is_some_and(|m| m.values().any(|svc| uses_default(plain(svc))));
+    let Some(Value::Mapping(networks)) = doc.get_mut("networks") else { return Ok(()) };
+    // Subnets the file pins itself are taken too, whether or not their networks exist yet.
+    let pinned = networks.values().filter_map(|n| plain(n).get("ipam")?.get("config")).flat_map(|c| list(plain(c)));
+    used.extend(pinned.filter_map(|c| str_at(c, "subnet")?.parse::<IpNet>().ok()));
+    if on_default && !networks.contains_key("default") {
+        networks.insert("default".into(), Value::Null);
+    }
+    for (key, n) in networks.iter_mut() {
+        let Some(key) = key.as_str() else { continue };
+        if n.is_null() {
+            *n = Value::Mapping(Mapping::new());
+        }
+        let Some(m) = n.as_mapping_mut() else { continue };
+        let external = m.get("external").map(plain).is_some_and(|v| v != &Value::Bool(false));
+        let bridge = matches!(m.get("driver").map(plain).and_then(Value::as_str), None | Some("bridge"));
+        let ipv4 = m.get("enable_ipv4").map(plain) != Some(&Value::Bool(false));
+        // Compose finds the live network by this name; one interpolated later isn't known here.
+        let name = m.get("name").map(plain).and_then(Value::as_str).map_or_else(|| format!("{project}_{key}"), str::to_string);
+        if external || !bridge || !ipv4 || m.contains_key("ipam") || name.contains('$') {
+            continue;
+        }
+        let subnet = match nets.get(&name) {
+            Some(subnets) => match subnets.iter().find(|s| matches!(s, IpNet::V4(v) if runtime::POOL.contains(v))) {
+                Some(s) => *s,
+                None => continue,
+            },
+            None => {
+                let s = runtime::free_subnets(&used, 24).next().ok_or_else(|| anyhow!("every subnet of {} is taken", runtime::POOL))?;
+                used.push(s);
+                s
+            }
+        };
+        let config = Mapping::from_iter([("subnet".into(), Value::String(subnet.to_string()))]);
+        m.insert("ipam".into(), Value::Mapping(Mapping::from_iter([("config".into(), Value::Sequence(vec![Value::Mapping(config)]))])));
+    }
+    Ok(())
 }
 
 /// Without the service's privileged switch (which only admins with the destroy grant can turn
@@ -403,7 +475,7 @@ mod tests {
     fn refuses_host_access_without_privileged_mode() {
         let mut s = stack();
         let ok = "services:\n  web:\n    image: nginx\n    volumes: [\"./conf:/etc/nginx/conf.d:ro\", \"data:/data\", \"/cache\"]\n    build: { context: ., dockerfile: Dockerfile }\n    env_file: [.env.web]\n    security_opt: [\"no-new-privileges:true\"]\n    privileged: false\n    network_mode: \"service:db\"\n    labels: { tugport.replica: \"9\" }\n  db:\n    image: postgres\nvolumes:\n  data: {}\nnetworks:\n  back: { driver: bridge, internal: true }\nx-extra: 1\n";
-        let out: Value = serde_yaml::from_str(&rewrite(ok, &s, "d1", "tp-shop").unwrap()).unwrap();
+        let out: Value = serde_yaml::from_str(&rewrite(ok, &s, "d1", "tp-shop", &HashMap::new()).unwrap()).unwrap();
         assert!(out["services"]["web"]["labels"].get("tugport.replica").is_none(), "user labels cannot claim Tugport's");
         for bad in [
             "services:\n  web:\n    image: x\n    privileged: true\n",
@@ -436,27 +508,74 @@ mod tests {
             "services:\n  web:\n    image: x\nsecrets:\n  k: { file: /etc/tugport/master.key }\n",
             "include: [/etc/x.yml]\nservices:\n  web:\n    image: x\n",
         ] {
-            assert!(rewrite(bad, &s, "d1", "tp-shop").is_err(), "{bad}");
+            assert!(rewrite(bad, &s, "d1", "tp-shop", &HashMap::new()).is_err(), "{bad}");
         }
         s.spec.privileged = true;
-        assert!(rewrite("services:\n  web:\n    image: x\n    network_mode: host\n", &s, "d1", "tp-shop").is_ok());
+        assert!(rewrite("services:\n  web:\n    image: x\n    network_mode: host\n", &s, "d1", "tp-shop", &HashMap::new()).is_ok());
     }
 
     #[test]
     fn rewrites_compose() {
         let s = stack();
-        let out = rewrite("services:\n  web:\n    image: nginx\n    labels: [\"x=y\"]\n  db:\n    image: postgres\n    networks: [internal]\nnetworks:\n  internal: {}\n", &s, "d1", "tp-shop").unwrap();
+        let out = rewrite("services:\n  web:\n    image: nginx\n    labels: [\"x=y\"]\n  db:\n    image: postgres\n    networks: [internal]\nnetworks:\n  internal: {}\n", &s, "d1", "tp-shop", &HashMap::new()).unwrap();
         let v: Value = serde_yaml::from_str(&out).unwrap();
         assert_eq!(v["services"]["web"]["labels"]["x"].as_str(), Some("y"));
         assert_eq!(v["services"]["web"]["labels"]["tugport.service"].as_str(), Some("svc1"));
         assert_eq!(v["services"]["web"]["networks"]["tp-shop"]["aliases"][0].as_str(), Some("plausible-web"));
         assert!(v["services"]["db"]["networks"].as_mapping().unwrap().contains_key("internal"));
         assert_eq!(v["networks"]["tp-shop"]["external"].as_bool(), Some(true));
-        let out = rewrite("services:\n  ci:\n    image: docker:dind\n    x-tugport-project-network: false\n    networks: [sandbox]\nnetworks:\n  sandbox: {}\n", &s, "d1", "tp-shop").unwrap();
+        let out = rewrite("services:\n  ci:\n    image: docker:dind\n    x-tugport-project-network: false\n    networks: [sandbox]\nnetworks:\n  sandbox: {}\n", &s, "d1", "tp-shop", &HashMap::new()).unwrap();
         let v: Value = serde_yaml::from_str(&out).unwrap();
         let ci = v["services"]["ci"].as_mapping().unwrap();
         assert_eq!(ci["networks"].as_sequence().unwrap().len(), 1, "an isolated service keeps only its own networks");
         assert!(!ci.contains_key("x-tugport-project-network"));
         assert_eq!(ci["labels"]["tugport.service"].as_str(), Some(s.id.as_str()), "it is still labelled as the stack's");
+    }
+
+    #[test]
+    fn stack_networks_get_a_subnet_from_the_pool_once() {
+        let mut s = stack();
+        s.spec.privileged = true; // for `ipam` and `driver: macvlan`
+        let net = |name: &str, subnet: &str| (name.to_string(), vec![subnet.parse::<IpNet>().unwrap()]);
+        let nets = |n: &[(String, Vec<IpNet>)]| n.iter().cloned().collect::<HashMap<_, _>>();
+        let other = net("tp-other", "10.200.0.0/24");
+        let subnet = |v: &Value, k: &str| v["networks"][k]["ipam"]["config"][0]["subnet"].as_str().map(str::to_string);
+        let yaml = "services:\n  web:\n    image: nginx\n  db:\n    image: postgres\n    networks: [back]\n  side:\n    image: x\n    network_mode: \"service:web\"\nnetworks:\n  back:\n  own: { ipam: { config: [{ subnet: 172.31.250.0/24 }] } }\n  ext: { external: true, name: x }\n  mac: { driver: macvlan }\n";
+        let run = |n: &[(String, Vec<IpNet>)]| serde_yaml::from_str::<Value>(&rewrite(yaml, &s, "d1", "tp-shop", &nets(n)).unwrap()).unwrap();
+
+        // A new stack: the implicit default and `back` get free /24s; the rest stay as declared.
+        let v = run(std::slice::from_ref(&other));
+        assert_eq!(subnet(&v, "back").as_deref(), Some("10.200.1.0/24"));
+        assert_eq!(subnet(&v, "default").as_deref(), Some("10.200.2.0/24"));
+        assert_eq!(subnet(&v, "own").as_deref(), Some("172.31.250.0/24"));
+        for k in ["ext", "mac", "tp-shop"] {
+            assert!(v["networks"][k].get("ipam").is_none(), "{k}");
+        }
+        // Once they exist, every deploy writes the same subnets, whatever else is free.
+        let v = run(&[net("tp-shop-plausible_back", "10.200.1.0/24"), net("tp-shop-plausible_default", "10.200.2.0/24")]);
+        assert_eq!((subnet(&v, "back").as_deref(), subnet(&v, "default").as_deref()), (Some("10.200.1.0/24"), Some("10.200.2.0/24")));
+        // Networks from before the pool keep no IPAM, so compose leaves them alone; a new one still gets a subnet.
+        let v = run(&[net("tp-shop-plausible_default", "192.168.48.0/20"), other]);
+        assert_eq!(subnet(&v, "default"), None);
+        assert_eq!(subnet(&v, "back").as_deref(), Some("10.200.1.0/24"));
+
+        // A network with a `name:` of its own is found by that name; an interpolated one is left to Docker.
+        let named = "services:\n  web:\n    image: x\n    networks: [a, b]\nnetworks:\n  a: { name: shared }\n  b: { name: \"${B}\" }\n";
+        let v = serde_yaml::from_str::<Value>(&rewrite(named, &s, "d1", "tp-shop", &nets(&[net("shared", "172.20.0.0/16")])).unwrap()).unwrap();
+        assert_eq!((subnet(&v, "a"), subnet(&v, "b")), (None, None));
+
+        // A subnet the stack pins itself is never picked for another of its networks.
+        let pins = "services:\n  web:\n    image: x\n    networks: [back, own]\nnetworks:\n  back: {}\n  own: { ipam: { config: [{ subnet: 10.200.0.0/24 }] } }\n";
+        let v = serde_yaml::from_str::<Value>(&rewrite(pins, &s, "d1", "tp-shop", &HashMap::new()).unwrap()).unwrap();
+        assert_eq!(subnet(&v, "back").as_deref(), Some("10.200.1.0/24"));
+
+        // No service on the default network: none is declared.
+        let v = serde_yaml::from_str::<Value>(&rewrite("services:\n  web:\n    image: nginx\n    networks: [back]\nnetworks:\n  back: {}\n", &s, "d1", "tp-shop", &HashMap::new()).unwrap()).unwrap();
+        assert!(v["networks"].get("default").is_none());
+        // An isolated service with no networks of its own is on the default network.
+        for ci in ["", "    networks: []\n"] {
+            let v = serde_yaml::from_str::<Value>(&rewrite(&format!("services:\n  ci:\n    image: x\n    x-tugport-project-network: false\n{ci}"), &s, "d1", "tp-shop", &HashMap::new()).unwrap()).unwrap();
+            assert_eq!(subnet(&v, "default").as_deref(), Some("10.200.0.0/24"), "{ci}");
+        }
     }
 }

@@ -264,12 +264,7 @@ async fn create_network(docker: &bollard::Docker, req: NetworkCreateRequest, pre
         return done(docker.create_network(req).await);
     }
     // Docker's default pools hold only about 30 bridge networks, so bridges get a subnet from POOL.
-    let nets = docker.list_networks(None::<bollard::query_parameters::ListNetworksOptions>).await.context("listing Docker networks")?;
-    let used: Vec<ipnet::IpNet> = nets
-        .into_iter()
-        .flat_map(|n| n.ipam.and_then(|i| i.config).unwrap_or_default())
-        .filter_map(|c| c.subnet?.parse().ok())
-        .collect();
+    let used: Vec<ipnet::IpNet> = networks(docker).await?.into_values().flatten().collect();
     for subnet in free_subnets(&used, prefix) {
         let config = IpamConfig { subnet: Some(subnet.to_string()), ..Default::default() };
         let req = NetworkCreateRequest { ipam: Some(Ipam { config: Some(vec![config]), ..Default::default() }), ..req.clone() };
@@ -282,13 +277,26 @@ async fn create_network(docker: &bollard::Docker, req: NetworkCreateRequest, pre
     bail!("creating network {name}: every subnet of {POOL} is taken")
 }
 
+/// Every Docker network's subnets, by name.
+pub async fn networks(docker: &bollard::Docker) -> Result<HashMap<String, Vec<ipnet::IpNet>>> {
+    let nets = docker.list_networks(None::<bollard::query_parameters::ListNetworksOptions>).await.context("listing Docker networks")?;
+    Ok(nets
+        .into_iter()
+        .map(|n| {
+            let subnets = n.ipam.and_then(|i| i.config).unwrap_or_default().into_iter().filter_map(|c| c.subnet?.parse().ok()).collect();
+            (n.name.unwrap_or_default(), subnets)
+        })
+        .collect())
+}
+
 /// Where Tugport's bridge networks get their subnets: a /24 per project, a /20 for a server's ingress.
 // ponytail: host routes aren't checked (Docker doesn't for explicit subnets), so a LAN in
-// 10.200.0.0/16 would be shadowed; make the pool a setting if a server ever has one.
-const POOL: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::new(10, 200, 0, 0), 16);
+// 10.200.0.0/16 would be shadowed; make the pool a setting if a server ever has one. Its 256
+// /24s are shared by project networks, compose stacks' own networks and ingress /20s.
+pub const POOL: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::new(10, 200, 0, 0), 16);
 
 /// The `/prefix` subnets of POOL that overlap none of `used`, in order.
-fn free_subnets(used: &[ipnet::IpNet], prefix: u8) -> impl Iterator<Item = ipnet::IpNet> {
+pub fn free_subnets(used: &[ipnet::IpNet], prefix: u8) -> impl Iterator<Item = ipnet::IpNet> {
     POOL.subnets(prefix)
         .into_iter()
         .flatten()

@@ -232,7 +232,7 @@ The settings fields are:
 - `deploy_policy`
 - `docker_cleanup: {enabled, interval_hours, build_cache_gb}`
 - `log_cleanup: {enabled, max_gb, max_days}`
-- `trusted_proxies`
+- `trusted_proxies`: ranges (Cloudflare's, a load balancer's) whose X-Forwarded-For names the visitor; apps get it in `X-Real-IP`. When Cloudflare connects to the server itself (from its published ranges, or through the tunnel) entries a client wrote into X-Forwarded-For ahead of the `CF-Connecting-IP` address are ignored, and a request from a Cloudflare Worker on another zone gets Cloudflare's Worker address `2a06:98c0:3600::103`. A Worker can write these headers itself when it reaches the server without passing through your zone, so with Cloudflare's ranges here, serve hosts through Cloudflare's proxy or tunnel rather than DNS-only. Cloudflare's headers from anyone else, such as a load balancer, are ignored
 - `builds: {max_parallel, cpus, memory_mb}` (`max_parallel` applies at once)
 - `alerts: {cpu_percent, memory_percent, disk_percent, gpu_temp_c, for_minutes}`
 - `updates: {auto, channel}`: `auto` (on by default) installs new releases by itself, checking every 6 hours

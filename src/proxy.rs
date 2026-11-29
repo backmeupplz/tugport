@@ -16,7 +16,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -616,21 +616,53 @@ fn host_of<B>(req: &Request<B>) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Cloudflare's published ranges (cloudflare.com/ips-v4, ips-v6).
+static CLOUDFLARE: std::sync::LazyLock<Vec<ipnet::IpNet>> = std::sync::LazyLock::new(|| {
+    [
+        "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+        "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+        "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+    ]
+    .iter()
+    .filter_map(|n| n.parse().ok())
+    .collect()
+});
+
 /// Address of the real client, honouring X-Forwarded-For only from trusted proxies.
-fn client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[ipnet::IpNet]) -> (IpAddr, bool) {
+/// `tunnel`: the route is served through cloudflared, which connects over loopback.
+fn client_ip(headers: &HeaderMap, peer: IpAddr, trusted: &[ipnet::IpNet], hop: bool, host: &str, tunnel: bool) -> (IpAddr, bool) {
+    let parse = |v: &str| v.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(parse);
+    // The ingress already found the visitor, with trusted proxies a worker node doesn't have.
+    if hop && let Some(ip) = header("x-real-ip") {
+        return (ip, true);
+    }
     let is_trusted = |ip: &IpAddr| ip.is_loopback() || trusted.iter().any(|n| n.contains(ip));
     if !is_trusted(&peer) {
         return (peer, false);
     }
-    let chain: Vec<IpAddr> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .collect();
-    let client = chain.iter().rev().find(|ip| !is_trusted(ip)).copied().or(chain.first().copied()).unwrap_or(peer);
+    // Cloudflare's headers count only on a request Cloudflare itself sent us; from anyone
+    // else (a load balancer, nginx on the box) they are whatever the client wrote.
+    let from_cf = (tunnel && peer.is_loopback()) || CLOUDFLARE.iter().any(|n| n.contains(&peer));
+    // A Cloudflare Worker's fetch leaves from Cloudflare's ranges with headers the Worker wrote
+    // (towards a host Cloudflare doesn't proxy, CF-Connecting-IP too), so it gets the one address
+    // Cloudflare itself gives Workers. Cloudflare adds CF-Worker, the Worker's zone, to every
+    // Worker subrequest; a Worker on the site's own zone passes its visitors on.
+    let own_zone = |zone: &str| host.parse::<IpAddr>().is_err() && (host == zone || host.strip_suffix(zone).is_some_and(|sub| sub.ends_with('.')));
+    if from_cf
+        && let Some(zone) = headers.get("cf-worker").map(|v| v.to_str().unwrap_or_default().trim().to_ascii_lowercase())
+        && !own_zone(&zone)
+    {
+        return (IpAddr::V6(Ipv6Addr::new(0x2a06, 0x98c0, 0x3600, 0, 0, 0, 0, 0x103)), true);
+    }
+    // Cloudflare appends the address that connected to it; whatever is left of that was written
+    // by the client, even when that address is in a trusted range (another Cloudflare service).
+    // Only a public one: a relay on loopback can claim to be the tunnel, and a client naming
+    // one of our own proxies there must not become it.
+    let private = |ip: IpAddr| internal(ip) || matches!(ip, IpAddr::V4(v4) if v4.is_private() || (v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64)) || matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xfe00 == 0xfc00);
+    let cf = header("cf-connecting-ip").filter(|ip| from_cf && !private(*ip));
+    let chain: Vec<IpAddr> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).filter_map(parse).collect();
+    let client = chain.iter().rev().find(|ip| !is_trusted(ip) || Some(**ip) == cf).copied().or(chain.first().copied()).unwrap_or(peer);
     (client, true)
 }
 
@@ -649,10 +681,10 @@ async fn handle(app: AppState, mut req: Request<Incoming>, peer: SocketAddr, tls
     let Some(route) = routes.find(&host, path) else {
         return page(StatusCode::NOT_FOUND, "Nothing here yet", &format!("No service is set up for {host}."));
     };
-    let (client, via_trusted) = client_ip(req.headers(), peer.ip(), &routes.trusted);
     // A neighbour proxy already chose this server and checked auth: serve from local
     // replicas only. Only Tugport itself can open connections from the mesh.
     let hop = req.headers().contains_key(HOP) && in_mesh(peer.ip());
+    let (client, via_trusted) = client_ip(req.headers(), peer.ip(), &routes.trusted, hop, &host, route.via_tunnel);
     // A non-ingress server has no certificates or auth config; it serves only forwarded
     // (hop) requests. A direct public request means DNS points at it by mistake, and serving
     // it would skip the site's basic auth, so refuse.
@@ -974,14 +1006,92 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "203.0.113.9, 10.0.0.2".parse().unwrap());
         let trusted: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-        assert_eq!(client_ip(&h, "10.0.0.3".parse().unwrap(), &trusted), ("203.0.113.9".parse().unwrap(), true));
+        assert_eq!(client_ip(&h, "10.0.0.3".parse().unwrap(), &trusted, false, "a.test", false), ("203.0.113.9".parse().unwrap(), true));
         // Untrusted peers cannot spoof their address.
-        assert_eq!(client_ip(&h, "198.51.100.7".parse().unwrap(), &trusted), ("198.51.100.7".parse().unwrap(), false));
+        assert_eq!(client_ip(&h, "198.51.100.7".parse().unwrap(), &trusted, false, "a.test", false), ("198.51.100.7".parse().unwrap(), false));
         // Mapped addresses in the chain count as IPv4.
         h.insert("x-forwarded-for", "::ffff:203.0.113.9".parse().unwrap());
-        assert_eq!(client_ip(&h, "10.0.0.3".parse().unwrap(), &trusted).0, "203.0.113.9".parse::<IpAddr>().unwrap());
+        assert_eq!(client_ip(&h, "10.0.0.3".parse().unwrap(), &trusted, false, "a.test", false).0, "203.0.113.9".parse::<IpAddr>().unwrap());
         assert!(in_mesh("10.99.0.2".parse().unwrap()));
         assert!(!in_mesh("10.98.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn client_ip_behind_cloudflare() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let trusted: Vec<ipnet::IpNet> = vec!["2a06:98c0::/29".parse().unwrap(), "172.64.0.0/13".parse().unwrap()];
+        let edge = ip("172.70.1.1");
+        assert_eq!(CLOUDFLARE.len(), 22);
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        // A visitor through Cloudflare.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9"), ("cf-connecting-ip", "203.0.113.9")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "a.test", false), (ip("203.0.113.9"), true));
+        // A visitor who writes X-Forwarded-For themselves doesn't choose their address.
+        let h = headers(&[("x-forwarded-for", "198.51.100.1, 203.0.113.9"), ("cf-connecting-ip", "203.0.113.9")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "a.test", false).0, ip("203.0.113.9"));
+        // Nor does one whose own address is in Cloudflare's ranges (WARP, another zone's service).
+        let h = headers(&[("x-forwarded-for", "198.51.100.1, 172.71.2.2"), ("cf-connecting-ip", "172.71.2.2")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "a.test", false).0, ip("172.71.2.2"));
+        // Through the tunnel: cloudflared on loopback passes the same headers.
+        assert_eq!(client_ip(&h, ip("127.0.0.1"), &trusted, false, "a.test", true).0, ip("172.71.2.2"));
+        // A relay on loopback forwarding a tunnel site's Host can't make a balancer the client.
+        let h2 = headers(&[("x-forwarded-for", "203.0.113.9, 10.0.0.7"), ("cf-connecting-ip", "10.0.0.7")]);
+        assert_eq!(client_ip(&h2, ip("127.0.0.1"), &["10.0.0.0/8".parse().unwrap()], false, "a.test", true).0, ip("203.0.113.9"));
+        // A Worker's fetch, through our zone or straight to a host Cloudflare doesn't proxy,
+        // gets Cloudflare's Worker address whatever it wrote.
+        let worker = ip("2a06:98c0:3600::103");
+        let h = headers(&[("x-forwarded-for", "198.51.100.1, 2a06:98c0:3600::103"), ("cf-connecting-ip", "2a06:98c0:3600::103"), ("cf-worker", "evil.test")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "a.test", false), (worker, true));
+        let h = headers(&[("x-forwarded-for", "198.51.100.1"), ("cf-connecting-ip", "198.51.100.1"), ("cf-worker", "evil.test")]);
+        assert_eq!(client_ip(&h, ip("2a06:98c0:3600::5"), &trusted, false, "a.test", false), (worker, true));
+        assert_eq!(client_ip(&h, ip("127.0.0.1"), &trusted, false, "a.test", true).0, worker);
+        // A Worker on the site's own zone passes its visitors on.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9"), ("cf-connecting-ip", "203.0.113.9"), ("cf-worker", "a.test")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "www.a.test", false).0, ip("203.0.113.9"));
+        assert_eq!(client_ip(&h, edge, &trusted, false, "a.test", false).0, ip("203.0.113.9"));
+        assert_eq!(client_ip(&h, edge, &trusted, false, "evila.test", false).0, worker);
+        // From an untrusted peer none of these headers count.
+        assert_eq!(client_ip(&h, ip("198.51.100.7"), &trusted, false, "a.test", false), (ip("198.51.100.7"), false));
+        // Behind a trusted load balancer that isn't Cloudflare, or nginx on loopback for a site
+        // that isn't on the tunnel, the client writes these headers: they don't count.
+        let lb: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let h = headers(&[("x-forwarded-for", "203.0.113.9"), ("cf-worker", "x")]);
+        assert_eq!(client_ip(&h, ip("10.0.0.3"), &lb, false, "a.test", false), (ip("203.0.113.9"), true));
+        assert_eq!(client_ip(&h, ip("127.0.0.1"), &lb, false, "a.test", false).0, ip("203.0.113.9"));
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 198.51.100.5"), ("cf-connecting-ip", "198.51.100.5")]);
+        let lbs: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap(), "198.51.100.5/32".parse().unwrap()];
+        assert_eq!(client_ip(&h, ip("10.0.0.3"), &lbs, false, "a.test", false).0, ip("203.0.113.9"));
+        assert_eq!(client_ip(&h, ip("127.0.0.1"), &lbs, false, "a.test", false).0, ip("203.0.113.9"));
+        // A Cloudflare address we haven't been told to trust counts as the client itself.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9"), ("cf-worker", "x")]);
+        assert_eq!(client_ip(&h, edge, &lb, false, "a.test", false), (edge, false));
+        let h = headers(&[("x-forwarded-for", "198.51.100.1, 203.0.113.9"), ("cf-connecting-ip", "198.51.100.1")]);
+        assert_eq!(client_ip(&h, ip("10.0.0.3"), &lb, false, "a.test", false).0, ip("203.0.113.9"));
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 100.64.0.7"), ("cf-connecting-ip", "100.64.0.7")]);
+        assert_eq!(client_ip(&h, ip("100.64.0.3"), &["100.64.0.0/10".parse().unwrap()], false, "a.test", false).0, ip("203.0.113.9"));
+        let h = headers(&[("cf-worker", "3.4")]);
+        assert_eq!(client_ip(&h, edge, &trusted, false, "1.2.3.4", false).0, ip("2a06:98c0:3600::103"));
+        // Two balancers: a client naming the first in CF-Connecting-IP doesn't become it.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 10.0.0.7"), ("cf-connecting-ip", "10.0.0.7")]);
+        assert_eq!(client_ip(&h, ip("10.0.0.3"), &lb, false, "a.test", false).0, ip("203.0.113.9"));
+        // A worker node, which trusts only the mesh, takes the visitor the ingress found.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 172.70.1.1"), ("x-real-ip", "203.0.113.9")]);
+        let ingress = ip("10.99.0.1");
+        let mesh: Vec<ipnet::IpNet> = vec!["10.99.0.0/16".parse().unwrap()];
+        assert_eq!(client_ip(&h, ingress, &mesh, true, "a.test", false), (ip("203.0.113.9"), true));
+        // Without the hop it walks the chain as before.
+        assert_eq!(client_ip(&h, ingress, &mesh, false, "a.test", false).0, edge);
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 172.70.1.1"), ("x-real-ip", "::ffff:203.0.113.9")]);
+        assert_eq!(client_ip(&h, ingress, &mesh, true, "a.test", false).0, ip("203.0.113.9"));
+        // An ingress that sent no X-Real-IP leaves the walk.
+        let h = headers(&[("x-forwarded-for", "203.0.113.9, 10.99.0.4")]);
+        assert_eq!(client_ip(&h, ingress, &mesh, true, "a.test", false).0, ip("203.0.113.9"));
         for ip in ["127.0.0.1", "::1", "0.0.0.0", "10.99.0.1", "169.254.169.254", "fe80::1", "::ffff:127.0.0.1"] {
             assert!(internal(ip.parse().unwrap()), "{ip}");
         }

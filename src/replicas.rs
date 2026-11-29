@@ -430,6 +430,10 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
     let mut db = database(replica)?.clone();
     let eng = db.engine;
     let primary_id = db.primary.take().ok_or_else(|| anyhow!("{} is not a replica", replica.name))?;
+    // Its first copy would land on top of the promoted database and point it back at the old primary.
+    if copying_now(app, &replica.id) {
+        bail!("{} is still taking its first copy of the primary; promote it once that finishes", replica.name);
+    }
     let c = runtime::running_replica(app, replica).await?;
     let script = match eng {
         Engine::Postgres => r#"psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'select pg_promote()'"#.to_string(),
@@ -463,6 +467,11 @@ fn state_key(replica_id: &str) -> String {
     format!("replica:{replica_id}")
 }
 
+/// A replica whose first copy is still running (or waits to resume after a restart).
+pub fn copying_now(app: &App, replica_id: &str) -> bool {
+    state(app, replica_id) == "copying"
+}
+
 /// Replication state for the panel: copying, following, or failed with the reason.
 pub fn state(app: &App, replica_id: &str) -> String {
     app.db.state::<String>(&state_key(replica_id)).unwrap_or_else(|| "following".into())
@@ -489,6 +498,21 @@ mod tests {
         assert_eq!(copying(&app).unwrap(), [("db".to_string(), "r".to_string(), "first".to_string())]);
         assert!(state(&app, "q").starts_with("failed"), "one with no first deploy doesn't pass for following");
         assert!(app.db.get_state(&state_key("gone")).unwrap().is_none(), "a deleted replica's state goes");
+    }
+
+    #[tokio::test]
+    async fn a_replica_still_copying_is_not_promoted() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let spec = r#"{"database": {"engine": "mysql", "primary": "db"}}"#;
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('r', 'p', 'db-replica-1', 'database', ?1, 0, 0)", [spec]).unwrap();
+        app.db.set_state(&state_key("r"), "copying").unwrap();
+        let r = store::service(&app, "r").unwrap().unwrap();
+        let e = promote(&app, &r).await.unwrap_err();
+        assert!(e.to_string().contains("still taking its first copy"), "{e:#}");
+        assert_eq!(state(&app, "r"), "copying");
+        let saved = store::service(&app, "r").unwrap().unwrap();
+        assert_eq!(saved.spec.database.and_then(|d| d.primary).as_deref(), Some("db"), "it still follows its primary");
     }
 
     #[test]

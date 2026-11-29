@@ -129,7 +129,7 @@ Every field has a default. See `src/model.rs`.
 | POST | `/api/services/{id}/hook` | Issues a new deploy webhook URL `{url}`; the old one stops working. Databases have none. |
 | GET | `/api/services/{id}/replicas` | Databases: `{replicas: [{id, name, state, nodes, replication}]}`. `replication` is `copying`, `following` or `failed: <reason>`. |
 | POST | `/api/services/{id}/replicas` | Databases, `operator`: `{placement?}` adds a read replica, see [Database replicas](#database-replicas). Returns `{replica: {id, name}, deploy_id}`; 503 during a reload of Tugport. A replica still `copying` when Tugport restarts goes on to follow its primary, unless the restart cut off its first deploy: then it ends `failed`, to be deleted and added again. |
-| POST | `/api/services/{id}/promote` | On a replica, `admin`: makes it a primary. Returns `{variable, message}`. |
+| POST | `/api/services/{id}/promote` | On a replica, `admin`: makes it a primary. Returns `{variable, message}`; 409 while its first copy runs. |
 | POST | `/api/services/{id}/deploy-key` | `{public_key}`: an SSH key to add to the repository. |
 
 `status` looks like `{state, running, desired, live_deploy, replicas: [{id, name, deploy, replica, state, health, ip, image, created, node, node_name}]}`. `node` is the id of the server the container runs on (`local` is the panel's own) and `node_name` its name. `state` is one of:

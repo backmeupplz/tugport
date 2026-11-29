@@ -7,7 +7,7 @@ use crate::secrets;
 use crate::store::{self, Project, Service};
 use anyhow::{Context, Result, anyhow, bail};
 use bollard::models::{
-    ContainerCreateBody, DeviceRequest, EndpointSettings, HealthConfig, HealthStatusEnum, HostConfig, HostConfigLogConfig,
+    ContainerCreateBody, DeviceRequest, EndpointSettings, HealthConfig, HealthStatusEnum, HostConfig, HostConfigLogConfig, Ipam, IpamConfig,
     Mount as DockerMount, MountTypeEnum, NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
@@ -244,21 +244,56 @@ pub async fn ensure_network(app: &App, project: &str) -> Result<String> {
         options: non_empty(options),
         ..Default::default()
     };
-    create_network(&app.docker, req).await?;
+    create_network(&app.docker, req, 24).await?;
     Ok(name)
 }
 
-/// Create a Tugport network unless it exists (or another deploy creates it meanwhile).
-async fn create_network(docker: &bollard::Docker, req: NetworkCreateRequest) -> Result<()> {
+/// Create a Tugport network unless it exists (or another deploy creates it meanwhile); a
+/// bridge gets a free `/prefix` of POOL.
+async fn create_network(docker: &bollard::Docker, req: NetworkCreateRequest, prefix: u8) -> Result<()> {
     if docker.inspect_network(&req.name, None::<bollard::query_parameters::InspectNetworkOptions>).await.is_ok() {
         return Ok(());
     }
     let name = req.name.clone();
     let req = NetworkCreateRequest { labels: Some(HashMap::from([(L_MANAGED.to_string(), "true".to_string())])), ..req };
-    match docker.create_network(req).await {
+    let done = |res: Result<_, bollard::errors::Error>| match res {
         Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
         Err(e) => Err(anyhow::Error::from(e).context(format!("creating network {name}"))),
+    };
+    if req.driver.as_deref() != Some("bridge") || req.ipam.is_some() {
+        return done(docker.create_network(req).await);
     }
+    // Docker's default pools hold only about 30 bridge networks, so bridges get a subnet from POOL.
+    let nets = docker.list_networks(None::<bollard::query_parameters::ListNetworksOptions>).await.context("listing Docker networks")?;
+    let used: Vec<ipnet::IpNet> = nets
+        .into_iter()
+        .flat_map(|n| n.ipam.and_then(|i| i.config).unwrap_or_default())
+        .filter_map(|c| c.subnet?.parse().ok())
+        .collect();
+    for subnet in free_subnets(&used, prefix) {
+        let config = IpamConfig { subnet: Some(subnet.to_string()), ..Default::default() };
+        let req = NetworkCreateRequest { ipam: Some(Ipam { config: Some(vec![config]), ..Default::default() }), ..req.clone() };
+        match docker.create_network(req).await {
+            // Taken meanwhile (another deploy, a compose stack): try the next one.
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 403, message }) if message.contains("overlaps") => continue,
+            res => return done(res),
+        }
+    }
+    bail!("creating network {name}: every subnet of {POOL} is taken")
+}
+
+/// Where Tugport's bridge networks get their subnets: a /24 per project, a /20 for a server's ingress.
+// ponytail: host routes aren't checked (Docker doesn't for explicit subnets), so a LAN in
+// 10.200.0.0/16 would be shadowed; make the pool a setting if a server ever has one.
+const POOL: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::new(10, 200, 0, 0), 16);
+
+/// The `/prefix` subnets of POOL that overlap none of `used`, in order.
+fn free_subnets(used: &[ipnet::IpNet], prefix: u8) -> impl Iterator<Item = ipnet::IpNet> {
+    POOL.subnets(prefix)
+        .into_iter()
+        .flatten()
+        .map(ipnet::IpNet::V4)
+        .filter(move |s| !used.iter().any(|u| u.contains(&s.network()) || s.contains(&u.network())))
 }
 
 /// Host interfaces of this server's Docker bridge networks.
@@ -277,7 +312,8 @@ pub async fn bridge_interfaces(docker: &bollard::Docker) -> Result<Vec<String>> 
 /// The ingress bridge on a server (multi-server setups only).
 async fn ensure_ingress(docker: &bollard::Docker) -> Result<()> {
     let options = HashMap::from([("com.docker.network.bridge.enable_icc".to_string(), "false".to_string())]);
-    create_network(docker, NetworkCreateRequest { name: INGRESS.into(), driver: Some("bridge".into()), options: Some(options), ..Default::default() }).await
+    // Every container on the server joins it, too many for a /24.
+    create_network(docker, NetworkCreateRequest { name: INGRESS.into(), driver: Some("bridge".into()), options: Some(options), ..Default::default() }, 20).await
 }
 
 /// First server added: running containers join their project's overlay with the same
@@ -876,6 +912,20 @@ mod tests {
             stop_on(&docker, "c1", 30).await.unwrap();
             assert_eq!(*calls.lock().unwrap(), ["POST stop"]);
         }
+    }
+
+    #[test]
+    fn bridges_get_the_first_free_subnet_of_the_pool() {
+        let net = |s: &str| s.parse::<ipnet::IpNet>().unwrap();
+        let first = |used: &[ipnet::IpNet]| free_subnets(used, 24).next().map(|s| s.to_string());
+        assert_eq!(first(&[]).as_deref(), Some("10.200.0.0/24"));
+        // Docker's own /16s and /20s elsewhere don't matter; ones in the pool, wider or narrower, do.
+        assert_eq!(first(&[net("172.17.0.0/16"), net("10.200.0.0/24"), net("10.200.1.128/25")]).as_deref(), Some("10.200.2.0/24"));
+        assert_eq!(first(&[net("10.200.0.0/20")]).as_deref(), Some("10.200.16.0/24"));
+        assert_eq!(first(&[net("10.0.0.0/8")]), None);
+        assert_eq!(free_subnets(&[], 24).count(), 256);
+        // An ingress /20 skips the block a project /24 sits in.
+        assert_eq!(free_subnets(&[net("10.200.0.0/24")], 20).next().map(|s| s.to_string()).as_deref(), Some("10.200.16.0/20"));
     }
 
     #[test]

@@ -556,6 +556,10 @@ pub async fn scale(app: &AppState, s: &Service, want: u32) -> Result<()> {
         removed?;
     }
     let nodes: std::collections::BTreeSet<String> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy == live).map(|r| r.node).collect();
+    // A deploy that went live meanwhile (a server's removal moving it) wrote where it runs.
+    if runtime::live_deploy(app, &s.id).as_deref() != Some(live.as_str()) {
+        return Ok(());
+    }
     app.db.set_state(&format!("nodes:{}", s.id), &nodes.into_iter().collect::<Vec<_>>().join(","))?;
     Ok(())
 }

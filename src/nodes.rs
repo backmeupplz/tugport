@@ -1050,11 +1050,11 @@ pub fn resume_retirements(app: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Services that run on this server and can move.
+/// Services placed on this server that can move, stopped and asleep ones too.
 fn movable_there(app: &App, node_id: &str) -> Result<Vec<Service>> {
     let mut out = vec![];
     for s in store::services(app, None)? {
-        if s.kind != "compose" && !is_pinned(&s) && !stopped(app, &s.id) && placed_there(app, &s.id, node_id)? {
+        if s.kind != "compose" && !is_pinned(&s) && placed_there(app, &s.id, node_id)? {
             out.push(s);
         }
     }
@@ -1081,6 +1081,11 @@ async fn drain(app: &AppState, node_id: &str) -> Result<()> {
                 left.push(s.name);
             } else if moved.contains(&s.id) {
                 bail!("{} could not move off the server; see its deploys", s.name);
+            } else if stopped(app, &s.id) {
+                // A deploy would start it: its containers are made again elsewhere, not started.
+                if !move_stopped(app, &s, node_id).await.with_context(|| format!("{} could not move off the server", s.name))? {
+                    left.push(s.name);
+                }
             } else if redeploy(app, &s, "drain")? {
                 moved.insert(s.id);
                 left.push(s.name);
@@ -1111,6 +1116,78 @@ async fn drain(app: &AppState, node_id: &str) -> Result<()> {
         // Old versions take seconds to go; the server's Docker needn't be asked 5 times a second.
         tokio::time::sleep(Duration::from_millis(if settled.is_some() { 2000 } else { 200 })).await;
     }
+}
+
+/// Move a stopped or asleep service off a server without starting it: the live version's
+/// containers are created again, stopped, on other servers (as many as it should run), where a
+/// start or a wake-up finds them, and the ones on this server go. False when it was started,
+/// deployed or moved meanwhile (the drain looks at it again).
+async fn move_stopped(app: &AppState, s: &Service, node_id: &str) -> Result<bool> {
+    let live = runtime::live_deploy(app, &s.id).ok_or_else(|| anyhow!("it has no live version"))?;
+    let image = runtime::live_image(app, &s.id).ok_or_else(|| anyhow!("its live version has no image"))?;
+    let reps: Vec<runtime::Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy == live).collect();
+    let (here, others): (Vec<_>, Vec<_>) = reps.iter().partition(|r| r.node == node_id);
+    let existing: Vec<String> = others.iter().map(|r| r.node.clone()).collect();
+    let missing = crate::autoscale::replicas(app, s).saturating_sub(existing.len() as u32);
+    let targets = if missing > 0 { place(app, s, missing, &existing).await? } else { vec![] };
+    let network = runtime::ensure_network(app, &s.project).await?;
+    let img = runtime::image_info(app, &image).await?;
+    // Before its turn: this can take minutes, and a wake-up waits for the turn.
+    for node in &targets {
+        ship_image(app, node, s, &image, &|_| {}).await?;
+    }
+    let gate = crate::sleep::turn(&s.id);
+    let mut deadline = gate.lock().await;
+    // Deploys don't take the turn: this checks again before writing where it runs, and that
+    // the servers it goes to aren't being removed meanwhile (a removal waits only for deploys).
+    let unchanged = || -> Result<bool> {
+        Ok(stopped(app, &s.id)
+            && !app.deployer.busy(&s.id)
+            && runtime::live_deploy(app, &s.id).as_deref() == Some(live.as_str())
+            && placed_there(app, &s.id, node_id)?
+            && targets.iter().all(|n| online(app, &n.id) && !draining(app, &n.id)))
+    };
+    let ids = |reps: &[runtime::Replica]| reps.iter().filter(|r| r.deploy == live).map(|r| r.id.clone()).collect::<HashSet<_>>();
+    // Started and scaled, or moved by another removal, while the image travelled.
+    if !unchanged()? || ids(&runtime::replicas(app, &s.id).await?) != ids(&reps) {
+        return Ok(false);
+    }
+    let mut next = reps.iter().map(|r| r.replica).max().unwrap_or(0);
+    let mut created: Vec<(String, String, String)> = vec![];
+    for node in &targets {
+        next += 1;
+        match runtime::create_replica(app, node, s, &live, next, &image, &img, &network, false).await {
+            Ok(id) => created.push((node.id.clone(), id, runtime::container_name(s, &live, next))),
+            Err(e) => {
+                for (node, id, name) in &created {
+                    let _ = runtime::remove(app, node, id, name).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    let key = format!("nodes:{}", s.id);
+    if !unchanged()? {
+        for (node, id, name) in &created {
+            let _ = runtime::remove(app, node, id, name).await;
+        }
+        return Ok(false);
+    }
+    // Servers it was placed on that didn't answer the listing keep their replicas.
+    let placed = app.db.get_state(&key)?.unwrap_or_default();
+    let nodes: std::collections::BTreeSet<&str> =
+        placed.split(',').filter(|n| !n.is_empty() && *n != node_id).chain(existing.iter().map(String::as_str)).chain(targets.iter().map(|n| n.id.as_str())).collect();
+    app.db.set_state(&key, &nodes.into_iter().collect::<Vec<_>>().join(","))?;
+    // A wake-up cut short leaves its deadline, which would skip starting the new containers.
+    *deadline = None;
+    tracing::info!("moved {}/{} off server {node_id} without starting it", s.project, s.name);
+    // A failure leaves them to `left_behind`, as the old version of a move.
+    for r in here {
+        if let Err(e) = runtime::stop_and_remove(app, r, 30).await {
+            tracing::warn!("removing {} from server {node_id}: {e:#}", r.name);
+        }
+    }
+    Ok(true)
 }
 
 /// Containers still on a server being emptied of services that moved off it (a move removes
@@ -1264,7 +1341,8 @@ pub async fn ship_image(app: &App, node: &NodeHandle, s: &Service, image: &str, 
 
 #[cfg(test)]
 mod tests {
-    use super::join_secret;
+    use super::{join_secret, runtime, util};
+    use serde_json::{Value, json};
     use crate::app::App;
     use crate::model::Placement;
 
@@ -1356,6 +1434,108 @@ mod tests {
         assert!(moved.is_finished(), "the drain waited for the move");
         let deploys: i64 = app.db.row("SELECT COUNT(*) FROM deploys", [], |r| r.get(0)).unwrap().unwrap();
         assert_eq!(deploys, 1, "no second deploy");
+    }
+
+    /// A stopped service on the server is moved, not left there, and not by a deploy (which
+    /// would start it): one that can't move (here, its server's Docker doesn't answer) keeps
+    /// the server.
+    #[tokio::test]
+    async fn a_stopped_service_is_moved_without_a_deploy() {
+        let app = App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('d', 's', 'live', 'push', 'web:1', 0)", []).unwrap();
+        app.db.set_state("live:s", "d").unwrap();
+        app.db.set_state("nodes:s", "n1").unwrap();
+        app.db.set_state("stopped:s", "1").unwrap();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), super::drain(&app, "n1")).await.unwrap().unwrap_err();
+        assert!(format!("{e:#}").contains("web could not move off"), "{e:#}");
+        let deploys: i64 = app.db.row("SELECT COUNT(*) FROM deploys", [], |r| r.get(0)).unwrap().unwrap();
+        assert_eq!(deploys, 1, "no deploy");
+        assert_eq!(app.db.get_state("nodes:s").unwrap().as_deref(), Some("n1"), "still placed there");
+    }
+
+    /// A fake Docker holding `containers`, which it lists (GET /containers/json), creates
+    /// (as "created") and removes. It records "create"/"start"/"stop"/"remove" with the container.
+    async fn fake_docker(containers: Vec<serde_json::Value>, actions: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> bollard::Docker {
+        use axum::http::{Method, Uri};
+        let held = std::sync::Arc::new(std::sync::Mutex::new(containers));
+        let api = axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+            let (held, actions) = (held.clone(), actions.clone());
+            async move {
+                let path = uri.path().to_string();
+                let last = path.rsplit('/').next().unwrap_or_default().to_string();
+                let mut held = util::lock(&held);
+                let reply = match (method, last.as_str()) {
+                    (Method::GET, "json") if path.ends_with("/containers/json") => json!(*held),
+                    (Method::GET, _) if path.contains("/images/") => json!({ "Id": "sha256:1", "Config": { "Cmd": ["serve"] } }),
+                    (Method::GET, _) => json!({ "Id": "x", "Name": "x", "State": { "Running": false } }),
+                    (Method::POST, "create") => {
+                        let body: Value = serde_json::from_str(&body).unwrap_or_default();
+                        let id = format!("new{}", held.len());
+                        util::lock(&actions).push(format!("create {id}"));
+                        held.push(json!({ "Id": id, "Names": ["/new"], "State": "created", "Created": 1, "Labels": body["Labels"] }));
+                        json!({ "Id": id, "Warnings": [] })
+                    }
+                    (Method::POST, action) => {
+                        let c = path.rsplit('/').nth(1).unwrap_or_default();
+                        util::lock(&actions).push(format!("{action} {c}"));
+                        Value::Null
+                    }
+                    (Method::DELETE, c) => {
+                        // Leftovers are removed by name before a create: only listed ones count.
+                        if held.iter().any(|h| h["Id"] == c) {
+                            util::lock(&actions).push(format!("remove {c}"));
+                            held.retain(|h| h["Id"] != c);
+                        }
+                        Value::Null
+                    }
+                    _ => Value::Null,
+                };
+                axum::Json(reply)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        bollard::Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap()
+    }
+
+    /// An asleep service on a server being removed gets its container made again on the other
+    /// server, not started, and the old one goes; a wake-up then finds it there.
+    #[tokio::test]
+    async fn an_asleep_service_moves_without_starting() {
+        let (here, there) = (std::sync::Arc::new(std::sync::Mutex::new(vec![])), std::sync::Arc::new(std::sync::Mutex::new(vec![])));
+        let panel_docker = fake_docker(vec![], here.clone()).await;
+        let app = {
+            let test = App::test();
+            let (paths, dir) = (test.paths.clone(), test.paths.data.parent().unwrap().to_path_buf());
+            std::fs::create_dir_all(paths.run.join("secrets")).unwrap();
+            App::new(paths.clone(), crate::db::Db::open(&paths.db()).unwrap(), crate::crypto::Keyring::new(&[7; 32]), panel_docker.clone(), crate::logs::SelfLog::new(dir.join("self")), 1).unwrap()
+        };
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('d', 's', 'live', 'push', 'web:1', 0)", []).unwrap();
+        app.db.exec("INSERT INTO nodes (id, name, status, created_at) VALUES ('n1', 'w1', 'online', 0)", []).unwrap();
+        app.db.set_state("live:s", "d").unwrap();
+        app.db.set_state("nodes:s", "n1").unwrap();
+        app.db.set_state("asleep:s", "0").unwrap();
+        app.db.set_state("draining:n1", "delete").unwrap();
+        let old = json!({ "Id": "old", "Names": ["/web-1"], "State": "exited", "Created": 0, "Labels": { "tugport.managed": "true", "tugport.service": "s", "tugport.deploy": "d", "tugport.replica": "1" } });
+        let handle = |id: &str, local: bool, docker| {
+            std::sync::Arc::new(super::NodeHandle { id: id.into(), name: id.into(), mesh_ip: None, local, ingress: local, docker, secret: None, region: None, labels: Default::default() })
+        };
+        let (panel, server) = (handle("local", true, panel_docker), handle("n1", false, fake_docker(vec![old], there.clone()).await));
+        util::write(&app.nodes.0).extend([("local".to_string(), panel), ("n1".to_string(), server)]);
+        tokio::time::timeout(std::time::Duration::from_secs(10), super::drain(&app, "n1")).await.unwrap().unwrap();
+        assert_eq!(util::lock(&here).clone(), ["create new0"], "made again on the panel, not started");
+        assert_eq!(util::lock(&there).clone(), ["stop old", "remove old"]);
+        assert_eq!(app.db.get_state("nodes:s").unwrap().as_deref(), Some("local"));
+        assert!(super::stopped(&app, "s"), "still asleep");
+        let deploys: i64 = app.db.row("SELECT COUNT(*) FROM deploys", [], |r| r.get(0)).unwrap().unwrap();
+        assert_eq!(deploys, 1, "no deploy");
+        let s = crate::store::service(&app, "s").unwrap().unwrap();
+        assert_eq!(runtime::current(&app, &s).await.unwrap().iter().map(|r| r.node.as_str()).collect::<Vec<_>>(), ["local"], "a wake-up finds it");
     }
 
     /// The containers a removal waits for: a moved service's old version, not what stays on the

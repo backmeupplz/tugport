@@ -56,6 +56,17 @@ impl App {
         }))
     }
 
+    /// A throwaway app for tests: its own data dir, and a Docker that never answers.
+    #[cfg(test)]
+    pub fn test() -> AppState {
+        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let paths = Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let db = Db::open(&paths.db()).unwrap();
+        let docker = bollard::Docker::connect_with_http("http://127.0.0.1:9", 5, bollard::API_DEFAULT_VERSION).unwrap();
+        App::new(paths, db, Keyring::new(&[7; 32]), docker, crate::logs::SelfLog::new(dir.join("self")), 1).unwrap()
+    }
+
     /// A state value kept sealed (encrypted to `context`), opened.
     pub fn sealed_state(&self, key: &str, context: &str) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
         self.db.get_state(key)?.map(|v| self.keys.open_str(context, &crate::crypto::unb64(&v)?)).transpose()

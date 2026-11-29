@@ -928,8 +928,8 @@ pub async fn remove(app: &AppState, node_id: &str) -> Result<()> {
     let _ = agent(&node, reqwest::Method::POST, "/agent/leave", None).await;
     app.db.exec("DELETE FROM nodes WHERE id = ?1", [node_id])?;
     app.db.exec(
-        "DELETE FROM state WHERE key IN (?1, ?2, ?3, ?4)",
-        params![format!("nodekey:{node_id}"), format!("rescheduled:{node_id}"), format!("draining:{node_id}"), format!("panelep:{node_id}")],
+        "DELETE FROM state WHERE key IN (?1, ?2, ?3)",
+        params![format!("nodekey:{node_id}"), format!("rescheduled:{node_id}"), format!("panelep:{node_id}")],
     )?;
     let _ = std::fs::remove_dir_all(app.paths.run.join("docker").join(node_id));
     set_peers(app)?;
@@ -948,26 +948,152 @@ pub fn keeps_data(app: &App, node_id: &str) -> Result<bool> {
     Ok(app.db.row("SELECT COUNT(*) > 0 FROM state WHERE key LIKE 'pin:%' AND value = ?1", [node_id], |r| r.get(0))?.unwrap_or(false))
 }
 
-/// Empty a server before removing it: no new replicas there, and the ones it runs move.
-pub async fn drain(app: &AppState, node_id: &str) -> Result<()> {
-    app.db.set_state(&format!("draining:{node_id}"), &util::now().to_string())?;
-    let mut moving = vec![];
-    for s in store::services(app, None)? {
-        if s.kind == "compose" || is_pinned(&s) || stopped(app, &s.id) || !placed_there(app, &s.id, node_id)? {
-            continue;
+/// Servers being retired by this process, so a second request doesn't race the first.
+static RETIRING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Being removed: takes no new work.
+pub fn draining(app: &App, node_id: &str) -> bool {
+    app.db.state::<String>(&format!("draining:{node_id}")).is_some()
+}
+
+/// The right to retire a server, held by one task at a time.
+pub struct Retiring(String);
+
+impl Retiring {
+    /// None while another task retires it.
+    pub fn claim(node_id: &str) -> Option<Self> {
+        let mut retiring = util::lock(&RETIRING);
+        if retiring.iter().any(|id| id == node_id) {
+            return None;
         }
-        if redeploy(app, &s, "drain")? {
-            moving.push(s.id);
+        retiring.push(node_id.to_string());
+        Some(Retiring(node_id.to_string()))
+    }
+}
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        util::lock(&RETIRING).retain(|id| *id != self.0);
+    }
+}
+
+/// Remove a server for good: move its services off, take it out of the mesh, then delete
+/// (or, with `keep_machine`, just forget) the cloud machine Tugport created for it. The
+/// `draining:` key holds the plan until it is done, so a restart (a reload's exec, say)
+/// resumes it; a failure clears it and the server takes work again.
+pub async fn retire(app: &AppState, claim: Retiring, keep_machine: bool) -> Result<()> {
+    let node_id = claim.0.as_str();
+    let key = format!("draining:{node_id}");
+    let result = async {
+        app.db.set_state(&key, if keep_machine { "keep" } else { "delete" })?;
+        // Whatever its status: the moves go to other servers, and the containers of one that
+        // doesn't answer are left behind (its services restarted elsewhere on their own).
+        drain(app, node_id).await?;
+        let machine = crate::cloud::machine_of(app, node_id);
+        let exists = || app.db.row("SELECT 1 FROM nodes WHERE id = ?1", [node_id], |r| r.get::<_, i64>(0)).map(|r| r.is_some());
+        // Its row, not its handle: one whose handle failed to load must not lose its machine
+        // and keep its row (`remove` fails for it instead).
+        let removed = if exists()? { remove(app, node_id).await } else { Ok(()) };
+        // Once its row is gone no server claims the machine, even when `remove` failed after.
+        if exists()? {
+            return removed;
+        }
+        match machine {
+            Some(m) if keep_machine => drop(app.db.exec("DELETE FROM cloud_servers WHERE id = ?1", [&m])?),
+            Some(m) => {
+                if let Err(e) = crate::cloud::destroy(app, &m).await {
+                    // The server is gone already; the machine stays listed for deleting by hand.
+                    crate::cloud::mark_failed(app, &m, &e)?;
+                    return Err(e);
+                }
+            }
+            None => {}
+        }
+        removed
+    }
+    .await;
+    let _ = app.db.del_state(&key);
+    result
+}
+
+/// Removals a restart cut off: each server and whether its machine is kept. A key left by a
+/// version before 0.1.47 (a timestamp, from a removal that failed or was cut off) doesn't say
+/// whether to keep the machine: it is cleared, and that server takes work again.
+fn pending_retirements(app: &App) -> Result<Vec<(String, bool)>> {
+    let keys: Vec<(String, String)> = app.db.rows("SELECT substr(key, 10), value FROM state WHERE key LIKE 'draining:%'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut out = vec![];
+    for (id, plan) in keys {
+        match plan.as_str() {
+            "keep" | "delete" => out.push((id, plan == "keep")),
+            _ => {
+                tracing::warn!("server {id} was left draining by an earlier removal; it takes work again (remove it again if needed)");
+                app.db.del_state(&format!("draining:{id}"))?;
+            }
         }
     }
-    let started = std::time::Instant::now();
-    while moving.iter().any(|id| app.deployer.busy(id)) {
-        if started.elapsed() > Duration::from_secs(1800) {
-            bail!("moving services off the server took too long");
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    Ok(out)
+}
+
+/// Finish the removals a restart cut off (after `deploy::resume_queued`, so the moves it
+/// resumed count as under way).
+pub fn resume_retirements(app: &AppState) -> Result<()> {
+    for (id, keep_machine) in pending_retirements(app)? {
+        let Some(claim) = Retiring::claim(&id) else { continue };
+        tracing::info!("resuming the removal of server {id}");
+        let app = app.clone();
+        tokio::spawn(async move {
+            if let Err(e) = retire(&app, claim, keep_machine).await {
+                tracing::error!("removing server {id}: {e:#}");
+            }
+        });
     }
     Ok(())
+}
+
+/// Services that run on this server and can move.
+fn movable_there(app: &App, node_id: &str) -> Result<Vec<Service>> {
+    let mut out = vec![];
+    for s in store::services(app, None)? {
+        if s.kind != "compose" && !is_pinned(&s) && !stopped(app, &s.id) && placed_there(app, &s.id, node_id)? {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// Empty a server before removing it (it is already marked draining, so nothing new goes
+/// there): the replicas it runs move. Fails, keeping the server, when one can't move.
+async fn drain(app: &AppState, node_id: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    // Deploys running before the drain may have picked this server without saying so yet (ones
+    // that start later can't pick it).
+    let before = app.deployer.running();
+    let mut moved = std::collections::HashSet::new();
+    loop {
+        // Before the scan, so a deploy that finishes in between has written where it placed.
+        let earlier = app.deployer.running().iter().any(|d| before.contains(d));
+        let mut left = vec![];
+        for s in movable_there(app, node_id)? {
+            // A deploy under way (a move a restart resumed, a push) is awaited, not replaced:
+            // another would cancel or supersede it.
+            if app.deployer.busy(&s.id) {
+                left.push(s.name);
+            } else if moved.contains(&s.id) {
+                bail!("{} could not move off the server; see its deploys", s.name);
+            } else if redeploy(app, &s, "drain")? {
+                moved.insert(s.id);
+                left.push(s.name);
+            }
+        }
+        if left.is_empty() && !earlier {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(3600) {
+            let what = if left.is_empty() { "deploys that started before the removal".to_string() } else { left.join(", ") };
+            bail!("moving services off the server took too long (waiting for {what})");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Nodes a service may run on, honoring its placement rules.
@@ -975,7 +1101,7 @@ pub fn eligible(app: &App, placement: &crate::model::Placement) -> Vec<Arc<NodeH
     app.all_nodes()
         .into_iter()
         .filter(|n| online(app, &n.id))
-        .filter(|n| app.db.state::<String>(&format!("draining:{}", n.id)).is_none())
+        .filter(|n| !draining(app, &n.id))
         .filter(|n| placement.node.as_ref().is_none_or(|want| *want == n.id || *want == n.name))
         .filter(|n| placement.region.as_ref().is_none_or(|r| n.region.as_ref() == Some(r)))
         .filter(|n| placement.labels.iter().all(|(k, v)| n.labels.get(k) == Some(v)))
@@ -1077,7 +1203,98 @@ pub async fn ship_image(app: &App, node: &NodeHandle, s: &Service, image: &str, 
 #[cfg(test)]
 mod tests {
     use super::join_secret;
+    use crate::app::App;
     use crate::model::Placement;
+
+    #[test]
+    fn a_restart_finds_the_removals_it_cut_off() {
+        let app = App::test();
+        for (node, plan) in [("a", "keep"), ("b", "delete"), ("c", "1764000000")] {
+            app.db.set_state(&format!("draining:{node}"), plan).unwrap();
+        }
+        let mut pending = super::pending_retirements(&app).unwrap();
+        pending.sort();
+        assert_eq!(pending, [("a".to_string(), true), ("b".to_string(), false)]);
+        assert!(super::draining(&app, "a") && !super::draining(&app, "c"), "an old version's key never deletes a machine");
+        let claim = super::Retiring::claim("a").unwrap();
+        assert!(super::Retiring::claim("a").is_none(), "one retirement at a time");
+        drop(claim);
+        assert!(super::Retiring::claim("a").is_some());
+    }
+
+    /// A server whose handle never loaded: the removal fails without deleting its machine, and
+    /// leaves the server as it was, ready to try again.
+    #[tokio::test]
+    async fn a_failed_removal_keeps_the_machine_and_takes_work_again() {
+        let app = App::test();
+        app.db.exec("INSERT INTO nodes (id, name, status, created_at) VALUES ('n1', 'w1', 'offline', 0)", []).unwrap();
+        app.db.exec("INSERT INTO cloud_servers (id, account_id, name, region, size, node_id, status, created_at) VALUES ('m', 'a', 'w1', 'r', 's', 'n1', 'joined', 0)", []).unwrap();
+        let claim = super::Retiring::claim("n1").unwrap();
+        assert!(super::retire(&app, claim, false).await.is_err());
+        assert!(!super::draining(&app, "n1"), "it takes work again");
+        assert!(super::Retiring::claim("n1").is_some(), "it can be removed again");
+        assert_eq!(crate::cloud::machine_of(&app, "n1").as_deref(), Some("m"), "its machine stays");
+    }
+
+    /// A server that missed a health check is still emptied, and a move that fails stops the
+    /// removal before its machine goes.
+    #[tokio::test]
+    async fn a_failed_move_keeps_the_machine() {
+        let app = App::test();
+        app.db.exec("INSERT INTO nodes (id, name, status, created_at) VALUES ('n3', 'w1', 'unreachable', 0)", []).unwrap();
+        app.db.exec("INSERT INTO cloud_servers (id, account_id, name, region, size, node_id, status, created_at) VALUES ('m', 'a', 'w1', 'r', 's', 'n3', 'joined', 0)", []).unwrap();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('d', 's', 'live', 'push', 'web:1', 0)", []).unwrap();
+        app.db.set_state("live:s", "d").unwrap();
+        app.db.set_state("nodes:s", "n3").unwrap();
+        // The move ends without moving it, whether its deploy fails (no Docker answers here)
+        // or waits for a reload another test started.
+        let ended = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                loop {
+                    if app.db.row("SELECT 1 FROM deploys WHERE trigger = 'drain'", [], |r| r.get::<_, i64>(0)).unwrap().is_some() {
+                        app.deployer.set_busy("s", false);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+        };
+        let claim = super::Retiring::claim("n3").unwrap();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(60), super::retire(&app, claim, false)).await.unwrap().unwrap_err();
+        ended.abort();
+        assert!(format!("{e:#}").contains("could not move"), "{e:#}");
+        let moves: i64 = app.db.row("SELECT COUNT(*) FROM deploys WHERE trigger = 'drain'", [], |r| r.get(0)).unwrap().unwrap();
+        assert_eq!(moves, 1, "the unreachable server was drained, once");
+        assert!(!super::draining(&app, "n3"), "it takes work again");
+        assert_eq!(crate::cloud::machine_of(&app, "n3").as_deref(), Some("m"), "its machine stays");
+    }
+
+    /// A move a restart resumed is awaited, not replaced by another deploy (which would cancel
+    /// or supersede it).
+    #[tokio::test]
+    async fn drain_waits_for_a_deploy_under_way() {
+        let app = App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('d', 's', 'live', 'push', 'web:1', 0)", []).unwrap();
+        app.db.set_state("live:s", "d").unwrap();
+        app.db.set_state("nodes:s", "n1").unwrap();
+        app.deployer.set_busy("s", true);
+        let moved = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                app.db.set_state("nodes:s", "n2").unwrap();
+                app.deployer.set_busy("s", false);
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), super::drain(&app, "n1")).await.unwrap().unwrap();
+        assert!(moved.is_finished(), "the drain waited for the move");
+        let deploys: i64 = app.db.row("SELECT COUNT(*) FROM deploys", [], |r| r.get(0)).unwrap().unwrap();
+        assert_eq!(deploys, 1, "no second deploy");
+    }
 
     #[test]
     fn broken_swarm_is_reported() {

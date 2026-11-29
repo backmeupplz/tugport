@@ -276,7 +276,7 @@ function MachineRow(props: { m: Machine; accounts: Account[]; pools: Pool[] | un
         <Action
           class="btn btn-ghost btn-sm px-2 text-bad"
           label={`Delete ${m.name}`}
-          confirm={`Delete ${m.name} at ${provider}? It has not joined, so nothing runs on it.`}
+          confirm={`Delete ${m.name} at ${provider}? It is not one of your servers, so nothing runs on it.`}
           run={() => del(`/cloud/servers/${m.id}`).then(props.onChanged)}
           done="Deleted the machine."
         >

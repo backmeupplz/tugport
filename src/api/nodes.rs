@@ -129,24 +129,16 @@ pub async fn remove(State(app): State<AppState>, Owner(a): Owner, Path(id): Path
     if !keeping.is_empty() && !q.force {
         return Err(ApiError::conflict(format!("{} keeps the data of {}; move or delete them first (or remove with force)", node.name, keeping.join(", "))));
     }
+    // The exec would cut the removal off; the next process would finish it, but the caller
+    // would only see a dropped connection.
+    if crate::handoff::draining() {
+        return Err(ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "Tugport is restarting; try again in a few seconds"));
+    }
+    let claim = nodes::Retiring::claim(&id).ok_or_else(|| ApiError::conflict(format!("{} is already being removed", node.name)))?;
     let machine = crate::cloud::machine_of(&app, &id);
     // Finishes even if the caller goes away: a half-drained server would take no new work.
-    let (app2, id2, m2) = (app.clone(), id.clone(), machine.clone());
-    detached(async move {
-        if nodes::online(&app2, &id2) {
-            nodes::drain(&app2, &id2).await?;
-        }
-        nodes::remove(&app2, &id2).await?;
-        match &m2 {
-            Some(m) if q.keep_machine => {
-                app2.db.exec("DELETE FROM cloud_servers WHERE id = ?1", [m])?;
-            }
-            Some(m) => crate::cloud::destroy(&app2, m).await?,
-            None => {}
-        }
-        anyhow::Ok(())
-    })
-    .await??;
+    let app2 = app.clone();
+    detached(async move { nodes::retire(&app2, claim, q.keep_machine).await }).await??;
     a.audit(&app, "node.remove", Some(&node.name), machine.as_ref().map(|_| if q.keep_machine { "machine kept" } else { "machine deleted" }));
     Ok(Json(json!({ "ok": true, "machine_deleted": machine.is_some() && !q.keep_machine })))
 }

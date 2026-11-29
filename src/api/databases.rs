@@ -27,6 +27,11 @@ pub async fn add(State(app): State<AppState>, a: Auth, Path(id): Path<String>, b
     if s.kind != "database" {
         return Err(ApiError::bad_request("only databases have replicas"));
     }
+    // Restarting the primary waits for a deploy, which waits for the next process: the exec
+    // would cut this off half-way.
+    if crate::handoff::draining() {
+        return Err(ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "Tugport is restarting; try again in a few seconds"));
+    }
     let placement = body.map(|b| b.0.placement).unwrap_or_default();
     let (app2, s2) = (app.clone(), s.clone());
     // Finishes even if the caller goes away (it may restart the primary).

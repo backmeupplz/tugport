@@ -31,6 +31,22 @@ impl Deployer {
     pub fn busy(&self, service_id: &str) -> bool {
         util::lock(&self.queues).contains_key(service_id)
     }
+
+    /// The deploys running now.
+    pub fn running(&self) -> Vec<String> {
+        util::lock(&self.queues).values().filter_map(|q| q.running.as_ref().map(|(id, _)| id.clone())).collect()
+    }
+
+    /// Make a service look mid-deploy (or not) without running anything.
+    #[cfg(test)]
+    pub fn set_busy(&self, service_id: &str, busy: bool) {
+        let mut queues = util::lock(&self.queues);
+        if busy {
+            queues.insert(service_id.into(), Queue { running: Some(("held".into(), CancellationToken::new())), waiting: None });
+        } else {
+            queues.remove(service_id);
+        }
+    }
 }
 
 #[derive(Default)]

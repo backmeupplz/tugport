@@ -257,6 +257,8 @@ async fn serve() -> Result<()> {
     acme::load_stored(&app);
     proxy::initial_routes(&app).await;
     deploy::resume_queued(&app)?;
+    nodes::resume_retirements(&app)?;
+    replicas::resume(&app)?;
     tokio::spawn(proxy::watch(app.clone()));
     tokio::spawn(acme::run(app.clone()));
     tokio::spawn(logs::collect(app.clone()));

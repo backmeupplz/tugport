@@ -179,8 +179,9 @@ pub async fn create_server(app: &AppState, account_id: &str, region: &str, size:
     }
 }
 
-fn mark_failed(app: &App, id: &str, e: &anyhow::Error) -> Result<()> {
-    app.db.exec("UPDATE cloud_servers SET status = 'failed', error = ?1 WHERE id = ?2", params![format!("{e:#}"), id])?;
+/// Left for the owner to delete under Cloud: no pool counts it and no server claims it.
+pub fn mark_failed(app: &App, id: &str, e: &anyhow::Error) -> Result<()> {
+    app.db.exec("UPDATE cloud_servers SET status = 'failed', error = ?1, node_id = NULL WHERE id = ?2", params![format!("{e:#}"), id])?;
     Ok(())
 }
 
@@ -305,7 +306,8 @@ fn pool_step(p: &Pool, machines: u32, creating: bool, cpu: Option<f64>, low_for_
 async fn keep_pool(app: &AppState, p: &Pool) -> Result<()> {
     let members: Vec<(String, String, Option<String>)> =
         app.db.rows("SELECT id, status, node_id FROM cloud_servers WHERE pool_id = ?1 AND status IN ('creating', 'joined') ORDER BY created_at", [&p.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let creating = members.iter().any(|(_, status, _)| status == "creating");
+    // A server joining or leaving (a removal a restart resumed) settles first.
+    let creating = members.iter().any(|(_, status, node)| status == "creating" || node.as_ref().is_some_and(|n| crate::nodes::draining(app, n)));
     let cpu = crate::metrics::cluster_cpu(app, 300);
     let now = util::now();
     let low_key = format!("poollow:{}", p.id);
@@ -332,16 +334,16 @@ async fn keep_pool(app: &AppState, p: &Pool) -> Result<()> {
         }
         PoolStep::Shrink => {
             // The newest server that keeps no data goes first.
-            for (id, _, node) in members.iter().rev() {
+            for (_, _, node) in members.iter().rev() {
                 let Some(node) = node else { continue };
                 if crate::nodes::keeps_data(app, node)? {
                     continue;
                 }
+                // Being removed by a request already.
+                let Some(claim) = crate::nodes::Retiring::claim(node) else { return Ok(()) };
                 tracing::info!("server pool {} removes a server (CPU {:.0}%)", p.name, cpu.unwrap_or(0.0));
                 app.db.del_state(&low_key)?;
-                crate::nodes::drain(app, node).await?;
-                crate::nodes::remove(app, node).await?;
-                return destroy(app, id).await;
+                return crate::nodes::retire(app, claim, false).await;
             }
             Ok(())
         }

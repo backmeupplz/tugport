@@ -95,7 +95,7 @@ export function Servers() {
               <Note>
                 {creating > 0 &&
                   `Tugport is setting up ${creating === 1 ? "a machine, which shows up here once it joins" : `${creating} machines, which show up here once they join`}. `}
-                {failed > 0 && `${failed === 1 ? "A machine" : `${failed} machines`} could not be created. `}
+                {failed > 0 && `${failed === 1 ? "A machine" : `${failed} machines`} could not be created or deleted. `}
                 The{" "}
                 <a class="link" href="/servers/cloud">
                   Cloud tab

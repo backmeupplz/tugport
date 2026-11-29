@@ -52,6 +52,10 @@ struct Binlog {
     /// Dump flag that writes where the copy starts following.
     position: &'static str,
     start: &'static str,
+    /// Run after `start`, and again when a restart cut it off.
+    read_only: &'static str,
+    /// The end of `start`, harmless when it ran already.
+    resume: &'static str,
     status: &'static str,
     following: &'static str,
     promote: &'static str,
@@ -64,7 +68,9 @@ const MYSQL: Binlog = Binlog {
     root_pw: "MYSQL_ROOT_PASSWORD",
     dump: "mysqldump",
     position: "--source-data=1",
-    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;",
+    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA;",
+    read_only: "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;",
+    resume: "START REPLICA;",
     status: "SHOW REPLICA STATUS",
     following: "Replica_IO_Running: Yes",
     promote: "STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;",
@@ -77,6 +83,9 @@ const MARIADB: Binlog = Binlog {
     dump: "mariadb-dump",
     position: "--master-data=1",
     start: "CHANGE MASTER TO MASTER_HOST='$PRIMARY_HOST', MASTER_PORT=3306, MASTER_USER='root', MASTER_PASSWORD='$pw'; START SLAVE;",
+    // Its start script passes --read-only.
+    read_only: "",
+    resume: "START SLAVE;",
     status: "SHOW SLAVE STATUS",
     following: "Slave_IO_Running: Yes",
     promote: "STOP SLAVE; RESET SLAVE ALL; SET GLOBAL read_only = OFF;",
@@ -244,11 +253,37 @@ pub async fn add(app: &AppState, primary: &Service, placement: Placement) -> Res
         store::set_file(app, &id, &target, Some(&content))?;
     }
     let replica = store::service(app, &id)?.ok_or_else(|| anyhow!("the replica was not saved"))?;
-    let deploy_id = deploy::enqueue(app, &replica, deploy::Request { trigger: "replica".into(), image: Some(image), ..Default::default() })?;
+    // Before the deploy, so a restart in between still finds it copying.
     app.db.set_state(&state_key(&id), "copying")?;
+    let deploy_id = deploy::enqueue(app, &replica, deploy::Request { trigger: "replica".into(), image: Some(image), ..Default::default() })?;
     let (app2, p, r, d) = (app.clone(), primary.id.clone(), id.clone(), deploy_id.clone());
     tokio::spawn(async move { follow(app2, p, r, d).await });
     Ok((replica, deploy_id))
+}
+
+/// Replicas a restart caught copying: each with its primary and first deploy.
+fn copying(app: &App) -> Result<Vec<(String, String, String)>> {
+    let mut out = vec![];
+    let ids: Vec<String> = app.db.rows("SELECT substr(key, 9) FROM state WHERE key LIKE 'replica:%' AND value = 'copying'", [], |r| r.get(0))?;
+    for id in ids {
+        let primary = store::service(app, &id)?.and_then(|r| r.spec.database.and_then(|d| d.primary));
+        let first = app.db.row("SELECT id FROM deploys WHERE service_id = ?1 AND trigger = 'replica' ORDER BY created_at DESC, rowid DESC LIMIT 1", [&id], |r| r.get(0))?;
+        match (primary, first) {
+            (Some(p), Some(d)) => out.push((p, id, d)),
+            (Some(_), None) => app.db.set_state(&state_key(&id), "failed: its first deploy was never queued")?,
+            (None, _) => app.db.del_state(&state_key(&id))?,
+        }
+    }
+    Ok(out)
+}
+
+/// Follow again the replicas a restart (a reload's exec, say) caught copying. One whose first
+/// deploy the restart cut off ends failed, to be deleted and added again.
+pub fn resume(app: &AppState) -> Result<()> {
+    for (p, r, d) in copying(app)? {
+        tokio::spawn(follow(app.clone(), p, r, d));
+    }
+    Ok(())
 }
 
 /// The primary's settings for a replica: its own volume, no public ports or aliases, and a
@@ -324,15 +359,23 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
         Engine::Redis => until(app, &dst, r#"redis-cli -a "$REDIS_PASSWORD" --no-auth-warning info replication"#, "master_link_status:up", wait).await,
         Engine::Mysql | Engine::Mariadb => {
             let b = Binlog::of(eng);
+            // Pointed at the primary already (a restart cut the start script or the wait short):
+            // copying again would be refused, so only the rest of the script and the wait are left.
+            let status = b.sql(&format!("-E -e '{}'", b.status));
+            if run(app, &dst, &status).await.context("checking replication")?.contains(&format!("_Host: {}\n", primary.name)) {
+                run(app, &dst, &b.sql(&format!("-e \"{} {}\"", b.resume, b.read_only))).await.context("starting replication")?;
+                return until(app, &dst, &status, b.following, wait).await;
+            }
             let dump = b.root(b.dump, &format!("--all-databases --single-transaction --routines --triggers --events {}", b.position));
             let producer = crate::backup::exec_cli(app, &src.node, &src.id, false, &dump)?;
             let consumer = crate::backup::exec_cli(app, &dst.node, &dst.id, true, &b.sql(""))?;
             crate::backup::pipe(producer, consumer, &|_, _| {}).await.context("copying the primary's data")?;
-            run(app, &dst, &format!("{SQL_PW}\n{}", b.sql(&format!("-e \"{}\"", b.start)))).await.context("starting replication")?;
-            until(app, &dst, &b.sql(&format!("-E -e '{}'", b.status)), b.following, wait).await
+            run(app, &dst, &format!("{SQL_PW}\n{}", b.sql(&format!("-e \"{} {}\"", b.start, b.read_only)))).await.context("starting replication")?;
+            until(app, &dst, &status, b.following, wait).await
         }
         Engine::Mongo => {
-            let add = format!("rs.add({{host: \"{}:27017\", priority: 0, votes: 0}}).ok", replica.name);
+            // Added already when a restart cut off the wait for it.
+            let add = format!("rs.conf().members.some(m => m.host == \"{0}:27017\") || rs.add({{host: \"{0}:27017\", priority: 0, votes: 0}}).ok", replica.name);
             run(app, &src, &mongo_shell(&add)).await.context("adding the replica to the set")?;
             let state = format!("rs.status().members.filter(m => m.name == \"{}:27017\").map(m => m.stateStr).join()", replica.name);
             until(app, &src, &mongo_shell(&state), "SECONDARY", Duration::from_secs(3600)).await
@@ -421,6 +464,25 @@ pub fn state(app: &App, replica_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_finds_the_replicas_it_caught_copying() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let spec = r#"{"database": {"engine": "postgres", "primary": "db"}}"#;
+        for (id, name) in [("r", "db-replica-1"), ("f", "db-replica-2"), ("q", "db-replica-3")] {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
+        }
+        for (id, trigger, at) in [("first", "replica", 1), ("later", "push", 2)] {
+            app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, created_at) VALUES (?1, 'r', 'queued', ?2, ?3)", params![id, trigger, at]).unwrap();
+        }
+        for (id, state) in [("r", "copying"), ("f", "failed: no"), ("q", "copying"), ("gone", "copying")] {
+            app.db.set_state(&state_key(id), state).unwrap();
+        }
+        assert_eq!(copying(&app).unwrap(), [("db".to_string(), "r".to_string(), "first".to_string())]);
+        assert!(state(&app, "q").starts_with("failed"), "one with no first deploy doesn't pass for following");
+        assert!(app.db.get_state(&state_key("gone")).unwrap().is_none(), "a deleted replica's state goes");
+    }
 
     #[test]
     fn variable_names() {

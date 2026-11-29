@@ -253,12 +253,13 @@ pub async fn pipe(mut producer: Command, mut consumer: Command, line: &(dyn Fn(&
     };
     // All at once: a consumer that writes a lot (restic's progress) must not stall the copy.
     let (p_out, c_status, copied) = tokio::join!(p.wait_with_output(), read, copy);
-    let p_out = p_out?;
-    if !p_out.status.success() {
+    let (p_out, c_status) = (p_out?, c_status?);
+    // A consumer that quits first kills a quiet producer with SIGPIPE: the consumer says why.
+    if !p_out.status.success() && (c_status.success() || !p_out.stderr.is_empty()) {
         bail!("the dump failed: {}", String::from_utf8_lossy(&p_out.stderr).trim());
     }
-    if !c_status?.success() {
-        bail!("restic failed: {}", Vec::from(tail).join("\n").trim());
+    if !c_status.success() {
+        bail!("the receiving side failed: {}", Vec::from(tail).join("\n").trim());
     }
     if copied? == 0 {
         bail!("the dump was empty");
@@ -896,5 +897,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), piped).await.expect("the pipe stalled").unwrap();
         let out = last.into_inner().unwrap();
         assert!(out.trim_end().ends_with("300000"), "{}", out.len());
+    }
+
+    /// A consumer that fails first kills the producer with SIGPIPE; the error is the consumer's.
+    #[tokio::test]
+    async fn pipe_reports_why_the_consumer_quit() {
+        let sh = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script]);
+            c
+        };
+        let e = pipe(sh("yes"), sh("head -c 1 >/dev/null; echo 'ERROR 3546: overlap' >&2; exit 1"), &|_, _| {}).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ERROR 3546"), "{e:#}");
     }
 }

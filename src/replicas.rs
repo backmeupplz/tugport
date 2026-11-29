@@ -366,6 +366,13 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
                 run(app, &dst, &b.sql(&format!("-e \"{} {}\"", b.resume, b.read_only))).await.context("starting replication")?;
                 return until(app, &dst, &status, b.following, wait).await;
             }
+            // A copy a restart cut off has loaded the primary's GTIDs already, and MySQL refuses
+            // them a second time. The replica is new, so its own history can go (RESET MASTER
+            // before 8.2).
+            if eng == Engine::Mysql {
+                let reset = |stmt: &str| b.sql(&format!("-e '{stmt}'"));
+                run(app, &dst, &format!("{} || {}", reset("RESET BINARY LOGS AND GTIDS"), reset("RESET MASTER"))).await.context("clearing the replica's binary logs")?;
+            }
             let dump = b.root(b.dump, &format!("--all-databases --single-transaction --routines --triggers --events {}", b.position));
             let producer = crate::backup::exec_cli(app, &src.node, &src.id, false, &dump)?;
             let consumer = crate::backup::exec_cli(app, &dst.node, &dst.id, true, &b.sql(""))?;

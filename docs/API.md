@@ -391,7 +391,7 @@ A replica is a database service of its own, `<db>-replica-N`, placed like any se
 | MongoDB | The primary restarts once as a one-member replica set; replicas join without votes, so the primary keeps working when they are away. |
 | Redis | `replicaof` |
 
-The project gets `<DB>_READ_URL` (for MongoDB, a replica-set URL that reads from secondaries) and `<DB>_REPLICA_N_URL` variables. Promoting a replica makes it a primary that stays one after restarts and points `<DB>_URL` at it; services read the new value on their next deploy or restart. Promote only when the primary is lost: if the old one still runs, both take writes. A primary with replicas cannot be deleted.
+The project gets `<DB>_READ_URL` (for MongoDB, a replica-set URL that reads from secondaries) and `<DB>_REPLICA_N_URL` variables. Promoting a replica makes it a primary that stays one after restarts and points `<DB>_URL` at it (its own `<DB>_REPLICA_N_URL` goes); services read the new value on their next deploy or restart. Promote only when the primary is lost: if the old one still runs, both take writes. A primary with replicas cannot be deleted. Deleting a replica drops its `<DB>_REPLICA_N_URL`, points `<DB>_READ_URL` at the replicas left, and takes a MongoDB replica out of the primary's replica set.
 
 ## MCP
 

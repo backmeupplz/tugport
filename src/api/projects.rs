@@ -479,6 +479,14 @@ pub async fn delete_service(
     app.db.exec("DELETE FROM services WHERE id = ?1", [&s.id])?;
     a.audit_service(&app, "service.delete", &s, q.volumes.then_some("with volumes"));
     crate::proxy::reload(&app);
+    // Before the response, so a replica added again under this name isn't caught by the cleanup;
+    // detached, so a client that goes doesn't cut it off.
+    let app2 = app.clone();
+    let _ = super::detached(async move {
+        crate::replicas::forget(&app2, &s).await;
+        anyhow::Ok(())
+    })
+    .await;
     Ok(ok())
 }
 

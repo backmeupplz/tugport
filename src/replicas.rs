@@ -384,10 +384,43 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
             // Added already when a restart cut off the wait for it.
             let add = format!("rs.conf().members.some(m => m.host == \"{0}:27017\") || rs.add({{host: \"{0}:27017\", priority: 0, votes: 0}}).ok", replica.name);
             run(app, &src, &mongo_shell(&add)).await.context("adding the replica to the set")?;
+            // Deleted meanwhile: its cleanup may have run before the add, so take it out again.
+            if store::service(app, &replica.id)?.is_none() {
+                run(app, &src, &mongo_shell(&mongo_remove(&replica.name))).await?;
+                bail!("the replica was deleted");
+            }
             let state = format!("rs.status().members.filter(m => m.name == \"{}:27017\").map(m => m.stateStr).join()", replica.name);
             until(app, &src, &mongo_shell(&state), "SECONDARY", Duration::from_secs(3600)).await
         }
     }
+}
+
+/// Takes a replica out of its primary's Mongo set; a no-op when it never joined.
+fn mongo_remove(name: &str) -> String {
+    format!("!rs.conf().members.some(m => m.host == \"{name}:27017\") || rs.remove(\"{name}:27017\").ok")
+}
+
+/// Clean up after a deleted replica: the project's URL variables stop leading to it, and a
+/// Mongo primary drops it from its set. Best effort, so a lost primary never blocks the delete.
+pub async fn forget(app: &App, replica: &Service) {
+    if let Err(e) = forget_inner(app, replica).await {
+        tracing::warn!("{}/{} was deleted, but cleaning up after it failed: {e:#}", replica.project, replica.name);
+    }
+}
+
+async fn forget_inner(app: &App, replica: &Service) -> Result<()> {
+    let Some(primary_id) = replica.spec.database.as_ref().and_then(|d| d.primary.as_deref()) else { return Ok(()) };
+    store::set_project_var(app, &replica.project_id, &var_name(&replica.name, "URL"), None)?;
+    let Some(primary) = store::service(app, primary_id)? else { return Ok(()) };
+    publish_urls(app, &primary)?;
+    if database(&primary)?.engine == Engine::Mongo {
+        let remove = async {
+            let c = runtime::running_replica(app, &primary).await?;
+            run(app, &c, &mongo_shell(&mongo_remove(&replica.name))).await
+        };
+        tokio::time::timeout(Duration::from_secs(60), remove).await.map_err(|_| anyhow!("{} did not answer within 60s", primary.name))??;
+    }
+    Ok(())
 }
 
 /// The password from a service's env (a Mongo replica keeps it under its renamed variable).
@@ -459,6 +492,8 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
     store::set_project_var(app, &s.project_id, &var, Some(&databases::url(eng, &s.name, &db.user, &pw, &db.database)))?;
     if let Some(old) = &old {
         publish_urls(app, old)?;
+        // No longer a replica, so nothing would remove its replica variable later.
+        store::set_project_var(app, &s.project_id, &var_name(&s.name, "URL"), None)?;
     }
     Ok(var)
 }
@@ -513,6 +548,40 @@ mod tests {
         assert_eq!(state(&app, "r"), "copying");
         let saved = store::service(&app, "r").unwrap().unwrap();
         assert_eq!(saved.spec.database.and_then(|d| d.primary).as_deref(), Some("db"), "it still follows its primary");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_replica_leaves_no_variables_behind() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let rows = [("db", "db", r#"{"database": {"engine": "postgres"}}"#), ("r1", "db-replica-1", r#"{"database": {"engine": "postgres", "primary": "db"}}"#), ("r2", "db-replica-2", r#"{"database": {"engine": "postgres", "primary": "db"}}"#)];
+        for (id, name, spec) in rows {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
+        }
+        let primary = store::service(&app, "db").unwrap().unwrap();
+        publish_urls(&app, &primary).unwrap();
+        let vars = |app: &App| store::project_vars(app, "p").unwrap().into_iter().map(|(k, v)| (k, v.to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        assert!(vars(&app)["DB_READ_URL"].contains("@db-replica-1:"));
+
+        let r1 = store::service(&app, "r1").unwrap().unwrap();
+        app.db.exec("DELETE FROM services WHERE id = 'r1'", []).unwrap();
+        forget(&app, &r1).await;
+        let v = vars(&app);
+        assert!(!v.contains_key("DB_REPLICA_1_URL"));
+        assert!(v["DB_READ_URL"].contains("@db-replica-2:"), "{}", v["DB_READ_URL"]);
+
+        let r2 = store::service(&app, "r2").unwrap().unwrap();
+        app.db.exec("DELETE FROM services WHERE id = 'r2'", []).unwrap();
+        forget(&app, &r2).await;
+        assert_eq!(vars(&app).keys().collect::<Vec<_>>(), Vec::<&String>::new(), "no replicas, no read URL");
+    }
+
+    #[test]
+    fn mongo_remove_script() {
+        assert_eq!(
+            mongo_shell(&mongo_remove("mg-replica-1")),
+            r#"mongosh --quiet -u "${MONGO_INITDB_ROOT_USERNAME:-$MONGO_USER}" -p "${MONGO_INITDB_ROOT_PASSWORD:-$MONGO_PASSWORD}" --authenticationDatabase admin --eval '!rs.conf().members.some(m => m.host == "mg-replica-1:27017") || rs.remove("mg-replica-1:27017").ok'"#
+        );
     }
 
     #[test]

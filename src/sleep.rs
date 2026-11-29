@@ -12,8 +12,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// A service's turn: waking, putting to sleep and starting take turns. It holds when the
-/// current wake-up gives up; once that has passed, waiting requests try once and fail fast
-/// instead of each waiting as long again.
+/// current wake-up gives up; once that has passed, requests that waited for it try once and
+/// fail fast instead of each waiting as long again, and one that came later starts it anew.
 type Turn = Arc<tokio::sync::Mutex<Option<Instant>>>;
 static TURNS: LazyLock<Mutex<HashMap<String, Turn>>> = LazyLock::new(Default::default);
 /// When this process started: services count as busy until then.
@@ -36,9 +36,22 @@ pub fn mark_active(app: &App, service_id: &str) {
 
 /// Start a sleeping service and return where to send the request once it answers.
 pub async fn wake(app: &App, service_id: &str, port: u16) -> Result<Vec<Upstream>> {
+    let came = Instant::now();
     let gate = turn(service_id);
     let mut deadline = gate.lock().await;
-    wake_in_turn(app, service_id, port, &mut deadline).await
+    let woken = wake_in_turn(app, service_id, port, &mut deadline).await;
+    // The last wake-up gave up before this request came, and still nothing answers: start it anew
+    // rather than fail until sleep_idle stops what it left, which steady traffic can keep from its turn.
+    // So an app slower to answer than its health timeout never wakes: the timeout is the contract.
+    if woken.is_err()
+        && deadline.is_some_and(|d| d <= came)
+        && leftover(app, service_id, &deadline)
+        && let Some(s) = store::service(app, service_id)?
+        && stop_running(app, &s, &runtime::replicas(app, service_id).await?, &mut deadline).await
+    {
+        return wake_in_turn(app, service_id, port, &mut deadline).await;
+    }
+    woken
 }
 
 /// API stop sets this before it waits for its turn: a wake-up in progress gives way at once.
@@ -61,7 +74,7 @@ pub async fn wake_in_turn(app: &App, service_id: &str, port: u16, deadline: &mut
     }
     let started = Instant::now();
     let timeout = Duration::from_secs(s.spec.rollout.health_timeout_s.max(MIN_WAKE_S).into());
-    // Asleep until every replica answers: routes built meanwhile (the start triggers a rebuild)
+    // Asleep until every running replica answers: routes built meanwhile (the start triggers a rebuild)
     // give it no targets, so requests wait here instead of reaching an app not listening yet.
     let waking = is_asleep(app, &s.id);
     // A stale route of a service stopped meanwhile (API stop clears `asleep`): nothing to wait for.
@@ -70,7 +83,7 @@ pub async fn wake_in_turn(app: &App, service_id: &str, port: u16, deadline: &mut
     }
     if waking && deadline.is_none() {
         tracing::info!("waking {}/{}", s.project, s.name);
-        // A replica that fails to start stays quiet, so the others still serve.
+        // A replica that fails to start is down, so the others still serve.
         let mut running = reps.iter().filter(|r| r.state == "running").count();
         for r in reps.iter().filter(|r| r.state != "running") {
             match runtime::start(app, &r.node, &r.id).await {
@@ -91,9 +104,17 @@ pub async fn wake_in_turn(app: &App, service_id: &str, port: u16, deadline: &mut
         if stopped(app, &s.id) {
             bail!("the service was stopped");
         }
-        let (mut up, mut quiet) = (vec![], vec![]);
+        // Quiet replicas run but do not answer yet; down ones (failed to start, crashed) are not
+        // waited for, so one dead replica does not hold up the others for the whole timeout. One
+        // still down when the others answer is stopped below, even if it would come back; the next
+        // deploy or wake-up starts it again.
+        let (mut up, mut quiet, mut down) = (vec![], vec![], vec![]);
         for r in runtime::current(app, &s).await? {
-            let ip = r.ip.as_deref().and_then(|a| a.parse::<std::net::IpAddr>().ok()).filter(|_| r.state == "running");
+            if r.state != "running" {
+                down.push(r);
+                continue;
+            }
+            let ip = r.ip.as_deref().and_then(|a| a.parse::<std::net::IpAddr>().ok());
             let answers = match ip {
                 Some(ip) => runtime::probe(app, &r.node, &ip.to_string(), port, None, false).await,
                 None => false,
@@ -108,10 +129,12 @@ pub async fn wake_in_turn(app: &App, service_id: &str, port: u16, deadline: &mut
         let timed_out = Instant::now() >= until;
         if !up.is_empty() && (!waking || quiet.is_empty() || timed_out) {
             if waking {
-                // The rebuild routes to every running replica: those that never answered stop.
-                let stops = quiet.iter().map(|r| runtime::stop(app, &r.node, &r.id, 5));
-                for (r, res) in quiet.iter().zip(futures_util::future::join_all(stops).await) {
-                    tracing::warn!("{}/{}: {} did not answer within {}s; stopped it", s.project, s.name, r.name, timeout.as_secs());
+                // The rebuild routes to every running replica: those that did not answer stop, down
+                // ones too, so Docker's restart policy cannot bring one back unprobed.
+                let stops = quiet.iter().chain(&down).map(|r| runtime::stop(app, &r.node, &r.id, 5));
+                for (r, res) in quiet.iter().chain(&down).zip(futures_util::future::join_all(stops).await) {
+                    let why = if r.state == "running" { "did not answer" } else { "was not running" };
+                    tracing::warn!("{}/{}: {} {why} after {:.1}s; stopped it", s.project, s.name, r.name, started.elapsed().as_secs_f32());
                     if let Err(e) = res {
                         tracing::warn!("stopping {}: {e:#}", r.name);
                     }
@@ -128,7 +151,7 @@ pub async fn wake_in_turn(app: &App, service_id: &str, port: u16, deadline: &mut
             }
             return Ok(up);
         }
-        // Still asleep; sleep_idle stops what runs, and the request after that wakes it anew.
+        // Still asleep; sleep_idle, or the next request after the deadline, stops what runs and wakes it anew.
         if timed_out {
             bail!("the service did not answer within {}s", timeout.as_secs());
         }
@@ -144,7 +167,6 @@ pub async fn run(app: AppState) {
 
 async fn sleep_idle(app: AppState) -> Result<()> {
     let app = &app;
-    let traffic = app.proxy.all_traffic();
     for s in store::services(app, None)? {
         if is_asleep(app, &s.id) {
             stop_leftovers(app, &s).await;
@@ -157,7 +179,7 @@ async fn sleep_idle(app: AppState) -> Result<()> {
         }
         let idle = || {
             let active: i64 = app.db.get_state(&format!("active:{}", s.id)).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
-            util::now() - traffic.get(&s.id).map(|t| t.last_at).unwrap_or(0).max(active).max(*STARTED)
+            util::now() - app.proxy.all_traffic().get(&s.id).map(|t| t.last_at).unwrap_or(0).max(active).max(*STARTED)
         };
         let limit = cfg.idle_minutes.max(1) as i64 * 60;
         if idle() < limit {
@@ -173,7 +195,7 @@ async fn sleep_idle(app: AppState) -> Result<()> {
         // Asleep first, so new requests wait for a wake-up instead of reaching a stopping container.
         app.db.set_state(&format!("asleep:{}", s.id), &util::now().to_string())?;
         crate::proxy::rebuild_now(app).await;
-        for r in runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.state == "running") {
+        for r in runtime::replicas(app, &s.id).await?.into_iter().filter(up) {
             runtime::stop(app, &r.node, &r.id, 30).await?;
         }
         tracing::info!("{}/{} is asleep after {} minutes without requests", s.project, s.name, idle() / 60);
@@ -183,24 +205,41 @@ async fn sleep_idle(app: AppState) -> Result<()> {
 }
 
 /// A wake-up that gave up, or whose requests all went away, leaves an asleep service's
-/// containers running: stop them once its time is up (unless a deploy is on), so the next
-/// request wakes the service anew.
+/// containers running: stop them once its time is up, so the next request wakes the service anew.
 async fn stop_leftovers(app: &App, s: &store::Service) {
     let gate = turn(&s.id);
-    // Behind the requests already waiting (each fails fast once the time is up), not a wake-up.
+    // Not for long: a wake-up may hold the turn (the next sweep tries again).
     let Ok(mut deadline) = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await else { return };
-    if deadline.is_some_and(|d| Instant::now() < d) || !is_asleep(app, &s.id) || app.deployer.busy(&s.id) {
+    if !leftover(app, &s.id, &deadline) {
         return;
     }
     let Ok(listing) = runtime::known_replicas(app).await else { return };
-    for r in listing.get(&s.id).into_iter().flatten().filter(|r| r.state == "running") {
+    stop_running(app, s, listing.get(&s.id).map(Vec::as_slice).unwrap_or_default(), &mut deadline).await;
+}
+
+/// Whether what runs of an asleep service is left over, for a caller holding its turn: no wake-up
+/// is on (`deadline`), and no stop or deploy, which take care of it.
+fn leftover(app: &App, service_id: &str, deadline: &Option<Instant>) -> bool {
+    deadline.is_none_or(|d| d <= Instant::now()) && is_asleep(app, service_id) && !stopped(app, service_id) && !app.deployer.busy(service_id)
+}
+
+/// Running, or crash-looping: Docker's restart policy brings it back until it is stopped.
+fn up(r: &runtime::Replica) -> bool {
+    r.state == "running" || r.state == "restarting"
+}
+
+/// Stop the leftovers in `reps`, briefly (asleep, they never got a request). Returns whether all
+/// stopped: the wake-up that left them is then over.
+async fn stop_running(app: &App, s: &store::Service, reps: &[runtime::Replica], deadline: &mut Option<Instant>) -> bool {
+    for r in reps.iter().filter(|r| up(r)) {
         tracing::info!("{}/{} is asleep: stopping {}", s.project, s.name, r.name);
-        if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
+        if let Err(e) = runtime::stop(app, &r.node, &r.id, 5).await {
             tracing::warn!("stopping {}: {e:#}", r.name);
-            return;
+            return false;
         }
     }
     *deadline = None;
+    true
 }
 
 #[cfg(test)]
@@ -209,7 +248,8 @@ mod tests {
 
     /// A panel whose Docker is a fake listing one stopped container per IP in `ips` (c0, c1, ...)
     /// of an asleep service (returned; domain a.test on `port`, health timeout `timeout_s`). The
-    /// fake records the actions asked of it, as "start c0".
+    /// fake records the actions asked of it, as "start c0". One without an IP ("") crash-loops once
+    /// started: it shows as restarting until it is stopped.
     async fn asleep_app(port: u16, timeout_s: u32, ips: &'static [&'static str]) -> (AppState, String, Arc<Mutex<Vec<String>>>, std::path::PathBuf) {
         let (app, id, actions, dir, _) = asleep_app_held(port, timeout_s, ips).await;
         (app, id, actions, dir)
@@ -256,8 +296,13 @@ mod tests {
                     .enumerate()
                     .map(|(i, ip)| {
                         let c = format!("c{i}");
+                        let state = match (running.contains(&c), ip.is_empty()) {
+                            (false, _) => "exited",
+                            (true, false) => "running",
+                            (true, true) => "restarting",
+                        };
                         serde_json::json!({
-                            "Id": c, "Names": [format!("/web-{i}")], "State": if running.contains(&c) { "running" } else { "exited" }, "Created": 0,
+                            "Id": c, "Names": [format!("/web-{i}")], "State": state, "Created": 0,
                             "Labels": { "tugport.managed": "true", "tugport.service": sid, "tugport.deploy": "d1", "tugport.replica": i.to_string() },
                             "NetworkSettings": { "Networks": { "tp-ingress": { "IPAddress": ip } } },
                         })
@@ -267,7 +312,7 @@ mod tests {
             }
         });
         use axum::response::IntoResponse;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = unused_listener().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, docker_api).await });
         let docker = bollard::Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
@@ -278,7 +323,23 @@ mod tests {
     /// A port nothing listens on (yet). A socket bound to it without listening would keep
     /// others off it, but connections to such a socket hang on macOS instead of failing.
     async fn free_port() -> u16 {
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+        unused_listener().await.local_addr().unwrap().port()
+    }
+
+    /// A listener on a port no other test here was given, so a parallel test's free port is
+    /// never its fake Docker or the same as another's. Other modules' tests and other processes
+    /// can still take a free port before it is used, but rarely.
+    async fn unused_listener() -> tokio::net::TcpListener {
+        static GIVEN: Mutex<Vec<u16>> = Mutex::new(vec![]);
+        loop {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let mut given = util::lock(&GIVEN);
+            if !given.contains(&port) {
+                given.push(port);
+                return l;
+            }
+        }
     }
 
     async fn route_targets(app: &App) -> Vec<crate::proxy::Target> {
@@ -324,36 +385,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A request on a stale route of a service stopped while asleep fails at once, starting nothing.
+    /// A request on a stale route of a service stopped (through the API) while asleep fails at
+    /// once, starting nothing.
     #[tokio::test]
     async fn a_service_stopped_while_asleep_is_not_woken() {
+        use axum::extract::{Path, State};
         let port = free_port().await;
         let (app, id, actions, dir) = asleep_app(port, 180, &["127.0.0.1"]).await;
-        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        let _ = crate::api::deploys::stop(State(app.clone()), owner(), Path(id.clone())).await.unwrap();
         let t = Instant::now();
         assert!(wake(&app, &id, port).await.is_err());
         assert!(t.elapsed() < Duration::from_millis(500));
-        assert!(actions_of(&actions).is_empty());
+        assert_eq!(actions_of(&actions), ["stop c0"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A wake-up that times out leaves the service asleep; requests after it fail at once, and
-    /// sleep_idle stops what it started so the next request wakes it anew.
+    /// A wake-up that times out leaves the service asleep, and sleep_idle stops what it started
+    /// so the next request wakes it anew.
     #[tokio::test]
     async fn a_timed_out_wake_goes_back_to_sleep() {
         let port = free_port().await;
         let (app, id, actions, dir) = asleep_app(port, 0, &["127.0.0.1"]).await;
         assert!(wake(&app, &id, port).await.is_err());
         assert!(is_asleep(&app, &id));
-        let t = Instant::now();
-        assert!(wake(&app, &id, port).await.is_err());
-        assert!(t.elapsed() < Duration::from_millis(500));
         assert_eq!(actions_of(&actions), ["start c0"]);
         sleep_idle(app.clone()).await.unwrap();
         assert_eq!(actions_of(&actions), ["start c0", "stop c0"]);
         assert!(is_asleep(&app, &id));
         assert!(wake(&app, &id, port).await.is_err());
         assert_eq!(actions_of(&actions), ["start c0", "stop c0", "start c0"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Requests that waited for a wake-up that times out fail with it rather than each waiting as
+    /// long again; one that comes later starts the service anew, and once the app answers, even
+    /// late, a request wakes it without starting it again.
+    #[tokio::test]
+    async fn waiters_share_one_deadline_and_a_later_request_starts_anew() {
+        let port = free_port().await;
+        let (app, id, actions, dir) = asleep_app(port, 0, &["127.0.0.1"]).await;
+        let t = Instant::now();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let (app, id) = (app.clone(), id.clone());
+                tokio::spawn(async move { wake(&app, &id, port).await })
+            })
+            .collect();
+        for w in waiters {
+            assert!(w.await.unwrap().is_err());
+        }
+        // One timeout (1s), not three.
+        assert!(t.elapsed() < Duration::from_millis(2500));
+        assert_eq!(actions_of(&actions), ["start c0"]);
+        assert!(wake(&app, &id, port).await.is_err());
+        assert_eq!(actions_of(&actions), ["start c0", "stop c0", "start c0"]);
+        assert!(is_asleep(&app, &id));
+        let _listening = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(wake(&app, &id, port).await.unwrap(), vec![Upstream::Local(addr)]);
+        assert_eq!(actions_of(&actions), ["start c0", "stop c0", "start c0"]);
+        assert!(!is_asleep(&app, &id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A replica that crashes on start does not hold up the wake-up: it ends once the running ones
+    /// answer, and the crashed one is stopped, so it is not routed if Docker brings it back.
+    #[tokio::test]
+    async fn a_down_replica_does_not_hold_up_a_wake() {
+        let port = free_port().await;
+        let (app, id, actions, dir) = asleep_app(port, 180, &["127.0.0.1", ""]).await;
+        let _listening = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let woken = tokio::time::timeout(Duration::from_secs(10), wake(&app, &id, port)).await.expect("the wake-up waited for the crashed replica");
+        assert_eq!(woken.unwrap(), vec![Upstream::Local(addr)]);
+        assert_eq!(actions_of(&actions), ["start c0", "start c1", "stop c1"]);
+        assert!(!is_asleep(&app, &id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A crash-looping replica left by a wake-up that gave up is stopped, by sleep_idle or by the
+    /// next request, which starts it anew.
+    #[tokio::test]
+    async fn a_crash_looping_leftover_is_stopped() {
+        let port = free_port().await;
+        let (app, id, actions, dir) = asleep_app(port, 0, &[""]).await;
+        assert!(wake(&app, &id, port).await.is_err());
+        sleep_idle(app.clone()).await.unwrap();
+        assert_eq!(actions_of(&actions), ["start c0", "stop c0"]);
+        assert!(wake(&app, &id, port).await.is_err());
+        assert!(wake(&app, &id, port).await.is_err());
+        assert_eq!(actions_of(&actions), ["start c0", "stop c0", "start c0", "stop c0", "start c0"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A request after a wake-up that gave up starts nothing while a stop waits for its turn.
+    #[tokio::test]
+    async fn a_late_request_does_not_start_a_service_being_stopped() {
+        let port = free_port().await;
+        let (app, id, actions, dir) = asleep_app(port, 0, &["127.0.0.1"]).await;
+        assert!(wake(&app, &id, port).await.is_err());
+        // What API stop sets before it waits for the turn.
+        app.db.set_state(&format!("stopped:{id}"), "1").unwrap();
+        assert!(wake(&app, &id, port).await.is_err());
+        assert_eq!(actions_of(&actions), ["start c0"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

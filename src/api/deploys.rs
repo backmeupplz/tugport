@@ -248,7 +248,7 @@ async fn start_or_restart_now(app: AppState, a: Auth, id: String, restart: bool)
 
 /// Start or restart of a sleeping service (with a domain): wait for it to answer as a wake-up
 /// would, so requests reach it only then. Returns whether it did. On failure it stays asleep
-/// and sleep_idle stops what started, as after a request's failed wake-up.
+/// and sleep_idle (or the next request) stops what started, as after a request's failed wake-up.
 async fn wake_asleep(app: &AppState, s: &crate::store::Service, deadline: &mut Option<std::time::Instant>) -> ApiResult<bool> {
     let Some(d) = crate::store::domains(app, Some(&s.id))?.into_iter().next().filter(|_| crate::sleep::is_asleep(app, &s.id)) else {
         return Ok(false);

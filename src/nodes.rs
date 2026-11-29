@@ -1069,6 +1069,7 @@ async fn drain(app: &AppState, node_id: &str) -> Result<()> {
     // that start later can't pick it).
     let before = app.deployer.running();
     let mut moved = std::collections::HashSet::new();
+    let mut settled = None;
     loop {
         // Before the scan, so a deploy that finishes in between has written where it placed.
         let earlier = app.deployer.running().iter().any(|d| before.contains(d));
@@ -1086,14 +1087,75 @@ async fn drain(app: &AppState, node_id: &str) -> Result<()> {
             }
         }
         if left.is_empty() && !earlier {
-            return Ok(());
+            // The moves are live, but each one's old version goes in the background, after the
+            // rollout's drain; leaving now would leave it running on the server.
+            let waited = settled.get_or_insert_with(std::time::Instant::now).elapsed();
+            match left_behind(app, node_id, waited).await {
+                Ok(names) if names.is_empty() => return Ok(()),
+                Ok(names) => left = names,
+                // A server whose Docker doesn't answer can still be removed; what runs there stays.
+                Err(e) if waited > Duration::from_secs(120) => {
+                    tracing::warn!("listing the containers of server {node_id}: {e:#}; removing it anyway");
+                    return Ok(());
+                }
+                Err(e) => left.push(format!("its containers ({e:#})")),
+            }
+        } else {
+            // A move still under way gets its old version's full drain once it is live.
+            settled = None;
         }
         if started.elapsed() > Duration::from_secs(3600) {
             let what = if left.is_empty() { "deploys that started before the removal".to_string() } else { left.join(", ") };
             bail!("moving services off the server took too long (waiting for {what})");
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Old versions take seconds to go; the server's Docker needn't be asked 5 times a second.
+        tokio::time::sleep(Duration::from_millis(if settled.is_some() { 2000 } else { 200 })).await;
     }
+}
+
+/// Containers still on a server being emptied of services that moved off it (a move removes
+/// its old version in the background, and a restart loses that task). Once `waited` passes
+/// the rollout's drain (at most 10 minutes) and the old version's stop, they are removed here.
+/// Empty when the server doesn't answer: its containers stay behind.
+async fn left_behind(app: &AppState, node_id: &str, waited: Duration) -> Result<Vec<String>> {
+    let Some(node) = app.node(node_id).filter(|n| online(app, &n.id)) else { return Ok(vec![]) };
+    let opts = ListContainersOptions { all: true, filters: Some(runtime::managed()), ..Default::default() };
+    let list = node.docker.list_containers(Some(opts)).await?;
+    let services: HashMap<String, Service> = store::services(app, None)?.into_iter().map(|s| (s.id.clone(), s)).collect();
+    let mut left = vec![];
+    for c in list {
+        let Some(s) = c.labels.as_ref().and_then(|l| services.get(l.get(runtime::L_SERVICE)?)) else { continue };
+        if !moved_off(&c, s, placed_there(app, &s.id, node_id)?) {
+            continue;
+        }
+        let name = runtime::listed_name(c.names);
+        // A deploy under way may still start it again (a stop-first rollout that failed).
+        if let Some(id) = &c.id
+            && waited > Duration::from_secs(u64::from(s.spec.rollout.drain_s.min(600)) + 60)
+            && !app.deployer.busy(&s.id)
+        {
+            tracing::info!("removing {name}, left on {} by a move", node.name);
+            match runtime::stop(app, node_id, id, 30).await {
+                // Stopped, it no longer gets in the way even if Docker won't delete it.
+                Ok(()) => {
+                    if let Err(e) = runtime::remove(app, node_id, id, &name).await {
+                        tracing::warn!("{name} is stopped on {} but stays: {e:#}", node.name);
+                    }
+                    continue;
+                }
+                Err(e) => tracing::warn!("stopping {name} on {}: {e:#}", node.name),
+            }
+        }
+        left.push(name);
+    }
+    Ok(left)
+}
+
+/// A container of a service that moved off this server: the version the move replaced, running
+/// or not (a stop-first rollout stopped it already; one that crashes may restart).
+fn moved_off(c: &bollard::models::ContainerSummary, s: &Service, placed_there: bool) -> bool {
+    let compose = c.labels.as_ref().is_some_and(|l| l.contains_key("com.docker.compose.project"));
+    !compose && s.kind != "compose" && !is_pinned(s) && !placed_there
 }
 
 /// Nodes a service may run on, honoring its placement rules.
@@ -1294,6 +1356,26 @@ mod tests {
         assert!(moved.is_finished(), "the drain waited for the move");
         let deploys: i64 = app.db.row("SELECT COUNT(*) FROM deploys", [], |r| r.get(0)).unwrap().unwrap();
         assert_eq!(deploys, 1, "no second deploy");
+    }
+
+    /// The containers a removal waits for: a moved service's old version, not what stays on the
+    /// server.
+    #[test]
+    fn a_moves_old_version_is_left_behind() {
+        use bollard::models::{ContainerSummary, ContainerSummaryStateEnum::*};
+        let service = |kind: &str, spec: &str| crate::store::Service { kind: kind.into(), spec: serde_json::from_str(spec).unwrap(), id: "s".into(), project_id: "p".into(), project: "shop".into(), name: "web".into(), created_at: 0, updated_at: 0 };
+        let container = |state, compose: bool| ContainerSummary {
+            state: Some(state),
+            labels: Some(if compose { [("com.docker.compose.project".to_string(), "x".to_string())].into() } else { Default::default() }),
+            ..Default::default()
+        };
+        let app = service("app", "{}");
+        assert!(super::moved_off(&container(RUNNING, false), &app, false), "the old version of a move");
+        assert!(!super::moved_off(&container(RUNNING, false), &app, true), "still placed there");
+        assert!(super::moved_off(&container(EXITED, false), &app, false), "stopped by a stop-first rollout");
+        assert!(!super::moved_off(&container(RUNNING, true), &app, false), "a compose container");
+        assert!(!super::moved_off(&container(RUNNING, false), &service("database", "{}"), false), "keeps its data there");
+        assert!(!super::moved_off(&container(RUNNING, false), &service("app", r#"{"ports":[{"host":8080,"container":80}]}"#), false), "holds a host port");
     }
 
     #[test]

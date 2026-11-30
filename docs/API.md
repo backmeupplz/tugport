@@ -102,7 +102,7 @@ Every field has a default. See `src/model.rs`.
 | `ports` | `[{container, host, protocol: tcp\|udp}]` |
 | `mounts` | `[{type: volume, name, target, readonly}, {type: bind, source, target, readonly}, {type: file, target}]`. Docker volumes are shared by everything on a server, so a volume a service adds must be new on every server or already used by this project, unless an admin with `destroy` attaches it. |
 | `resources` | `{cpus, memory_mb, memory_reservation_mb}` |
-| `health` | `{kind: auto\|http\|tcp\|command\|none, path, port, command, interval_s, timeout_s, retries, start_period_s}` |
+| `health` | `{kind: auto\|http\|tcp\|command\|none, path, port, command, interval_s, timeout_s, retries, start_period_s, restart_unhealthy}`. `restart_unhealthy` (default false) restarts a live replica whose Docker health check (the image's `HEALTHCHECK` or `command`) keeps failing, after the alert delay, then twice as long between restarts, up to an hour. |
 | `rollout` | `{strategy: start_first\|stop_first, drain_s, health_timeout_s, keep_images}` |
 | `deploy_policy` | `cancel` or `queue` |
 | Container options | `gpu`, `cap_add`, `cap_drop`, `groups`, `sysctls`, `privileged`, `docker_socket`, `host_network`, `no_new_privileges` |
@@ -285,6 +285,14 @@ The `config` for each kind:
 - **telegram:** `{bot_token, chat_id, thread_id?}`
 - **email:** `{host, port?, tls?, username?, password?, from, to}`
 - **webhook:** `{url}`
+
+The events, for `events` (a prefix such as `service` covers every `service.*` event; `*` is everything):
+- `deploy.succeeded`, `deploy.failed` (also says when the previous version a failed stop-first rollout started again is not healthy either)
+- `service.crashing` (3 exits in 10 minutes), `service.oom`
+- `service.unhealthy` when a live replica's Docker health check has failed for `alerts.for_minutes`, and `service.unhealthy.recovered` once it passes again
+- `alert` (server CPU, memory, disk and GPU thresholds)
+- `certificate.failed`, `backup.failed`
+- `node.offline` (a server, or a pinned service on it, is gone), `node.failed` (a cloud server did not join)
 
 ## Registries
 

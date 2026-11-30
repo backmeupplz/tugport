@@ -50,6 +50,7 @@ function toForm(spec: Spec) {
     hTimeout: str(spec.health?.timeout_s),
     hRetries: str(spec.health?.retries),
     hStart: str(spec.health?.start_period_s),
+    hRestart: spec.health?.restart_unhealthy ?? false,
     strategy: spec.rollout?.strategy ?? "start_first",
     drain: str(spec.rollout?.drain_s),
     healthTimeout: str(spec.rollout?.health_timeout_s),
@@ -103,6 +104,7 @@ function toSpec(spec: Spec, f: Form, kind: string): Spec {
     timeout_s: num(f.hTimeout) ?? 5,
     retries: num(f.hRetries) ?? 3,
     start_period_s: num(f.hStart) ?? 0,
+    restart_unhealthy: f.hRestart,
   };
   next.rollout = { strategy: f.strategy, drain_s: num(f.drain) ?? 10, health_timeout_s: num(f.healthTimeout) ?? 180, keep_images: num(f.keepImages) ?? 3 };
   next.deploy_policy = f.policy || null;
@@ -307,6 +309,14 @@ function SettingsForm({ c, onSaved }: { c: Ctx; onSaved: () => void }) {
               <Input label="Retries" info="How many checks in a row must fail before a replica counts as unhealthy." type="number" min={0} {...bind("hRetries")} />
               <Input label="Start period (s)" info="Failed checks during this long after a start do not count, for apps that take a while to boot." type="number" min={0} {...bind("hStart")} />
             </div>
+          )}
+          {f.hKind !== "none" && (
+            <Check
+              checked={f.hRestart}
+              onChange={(hRestart) => set({ hRestart })}
+              label="Restart replicas that stay unhealthy"
+              info="When a running replica keeps failing its Docker health check (the image's HEALTHCHECK, or the command above) for as long as server alerts wait, Tugport restarts it, then waits twice as long before each further restart, up to an hour. HTTP and TCP checks run only during deploys. Notifications go out either way."
+            />
           )}
         </Section>
 

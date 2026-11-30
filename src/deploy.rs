@@ -2,7 +2,7 @@
 //! automatic rollback when the new version is unhealthy.
 
 use crate::app::{App, AppState};
-use crate::model::{DeployPolicy, Source, Strategy};
+use crate::model::{DeployPolicy, Health, HealthKind, Source, Strategy};
 use crate::runtime::{self, Replica};
 use crate::secrets::Masker;
 use crate::store::{self, Service};
@@ -460,14 +460,32 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
         for (node, id, name) in &created {
             let _ = runtime::remove(app, node, id, name).await;
         }
-        if strategy == Strategy::StopFirst && !old.is_empty() {
+        // What ran before (not replicas of a stopped or sleeping service, which stay down).
+        let serving: Vec<&Replica> = old.iter().filter(|r| matches!(r.state.as_str(), "running" | "restarting")).collect();
+        if strategy == Strategy::StopFirst && !serving.is_empty() {
             log.line("Starting the previous version again");
-            for r in &old {
-                if let Err(e) = runtime::start(app, &r.node, &r.id).await {
-                    log.line(&format!("Warning: could not start {} again: {e:#}", r.name));
+            // Nothing serves unless it comes back healthy too, so say so when it doesn't. By the
+            // check the old containers have, not the new spec's (often what failed).
+            let problems: Vec<String> = futures_util::future::join_all(serving.iter().map(|r| async {
+                runtime::start(app, &r.node, &r.id).await.context("it did not start")?;
+                let check = runtime::docker_check(app, &r.node, &r.id).await;
+                let mut was = s.clone();
+                was.spec.health = Health { kind: if check == Some(false) { HealthKind::None } else { HealthKind::Auto }, ..Health::default() };
+                runtime::wait_healthy(app, &was, &r.node, &r.id, &network, timeout, check == Some(true), &|_| {}).await
+            }))
+            .await
+            .into_iter()
+            .zip(&serving)
+            .filter_map(|(res, r)| res.err().map(|why| format!("{}: {why:#}", r.name)))
+            .collect();
+            if !problems.is_empty() {
+                for p in &problems {
+                    log.line(&format!("Warning: the previous version is not healthy: {p}"));
                 }
+                return Err(anyhow!("{e:#}; the previous version is not healthy either ({})", problems.join("; ")));
             }
-        } else if !old.is_empty() {
+            log.line("The previous version is healthy again.");
+        } else if !serving.is_empty() {
             log.line("The previous version keeps serving traffic.");
         }
         return Err(e);

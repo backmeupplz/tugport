@@ -234,6 +234,8 @@ pub struct Health {
     pub timeout_s: u32,
     pub retries: u32,
     pub start_period_s: u32,
+    /// Restart a live replica whose Docker health check keeps failing (backing off each time).
+    pub restart_unhealthy: bool,
 }
 
 impl Default for Health {
@@ -247,6 +249,7 @@ impl Default for Health {
             timeout_s: 5,
             retries: 3,
             start_period_s: 0,
+            restart_unhealthy: false,
         }
     }
 }

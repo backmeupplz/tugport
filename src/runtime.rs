@@ -424,9 +424,21 @@ pub struct ImageInfo {
 pub async fn image_info(app: &App, image: &str) -> Result<ImageInfo> {
     let i = app.docker.inspect_image(image).await.with_context(|| format!("inspecting {image}"))?;
     let c = i.config.unwrap_or_default();
-    let has_healthcheck = c.healthcheck.as_ref().and_then(|h| h.test.as_ref()).is_some_and(|t| t.first().is_some_and(|f| f != "NONE"));
+    let has_healthcheck = checks(c.healthcheck.as_ref());
     let exposed = c.exposed_ports.unwrap_or_default().keys().filter_map(|k| k.split('/').next()?.parse().ok()).collect();
     Ok(ImageInfo { entrypoint: c.entrypoint.unwrap_or_default(), cmd: c.cmd.unwrap_or_default(), has_healthcheck, exposed })
+}
+
+fn checks(h: Option<&HealthConfig>) -> bool {
+    h.and_then(|h| h.test.as_ref()).is_some_and(|t| t.first().is_some_and(|f| f != "NONE"))
+}
+
+/// A container's Docker health check (its image's or one Tugport set): Some(true) when it has
+/// one, Some(false) when it was turned off, None when there is none or it can't be read.
+pub async fn docker_check(app: &App, node: &str, id: &str) -> Option<bool> {
+    let i = app.docker_on(node).ok()?.inspect_container(id, None::<bollard::query_parameters::InspectContainerOptions>).await.ok()?;
+    let h = i.config?.healthcheck?;
+    Some(checks(Some(&h)))
 }
 
 /// The process a container should run, before it is wrapped by Tugport's init.
@@ -724,7 +736,7 @@ pub async fn remove_service(app: &App, s: &Service, volumes: bool) -> Result<()>
             }
         }
     }
-    for key in ["pin", "nodes", "stopped", "hook", "live", "asleep", "exposed", "active", "scale", "replica"] {
+    for key in ["pin", "nodes", "stopped", "hook", "live", "asleep", "exposed", "active", "scale", "replica", "unhealthy"] {
         let _ = app.db.del_state(&format!("{key}:{}", s.id));
     }
     let _ = std::fs::remove_dir_all(app.paths.sources().join(&s.id));

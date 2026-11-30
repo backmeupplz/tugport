@@ -595,7 +595,7 @@ function Notifications() {
             <ConfigInput key={key} label={label} type={type} value={f.config[key]} onChange={(v) => set((s) => ({ config: { ...s.config, [key]: v } }))} />
           ))}
           {f.kind === "email" && <Check checked={f.tls} onChange={(tls) => set({ tls })} label="Use TLS" />}
-          <Input label="Events" hint="Use * for everything, or list events such as deploy.failed, deploy.succeeded, certificate.failed and alert (server CPU, memory, disk and GPU alerts)." class="font-mono" {...bind("events")} />
+          <Input label="Events" hint="Use * for everything, or list events such as deploy.failed, deploy.succeeded, certificate.failed, service.unhealthy (a replica keeps failing its health check, and when it recovers) and alert (server CPU, memory, disk and GPU alerts)." class="font-mono" {...bind("events")} />
           <FormButtons s={s} submit="Add channel" onCancel={() => setOpen(false)} />
         </form>
       </Modal>

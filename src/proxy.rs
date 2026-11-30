@@ -1009,11 +1009,18 @@ mod tests {
         let key = Arc::new(rustls::sign::SingleCertAndKey::from(certified_key(&cert.cert.pem(), &cert.signing_key.serialize_pem()).unwrap()));
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        // A client offering both groups gets the hybrid; a ring client (X25519, P-256, P-384) still connects
-        for (client_provider, want) in [(aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768), (ring::default_provider(), NamedGroup::X25519)] {
+        let p256_only = rustls::crypto::CryptoProvider { kx_groups: vec![ring::kx_group::SECP256R1], ..ring::default_provider() };
+        let (tls13, tls12): (&[_], &[_]) = (&[&rustls::version::TLS13], &[&rustls::version::TLS12]);
+        // A client offering both groups gets the hybrid; older clients (X25519, P-256 only, TLS 1.2) still connect
+        for (client_provider, versions, want) in [
+            (aws_lc_rs::default_provider(), tls13, NamedGroup::X25519MLKEM768),
+            (ring::default_provider(), tls13, NamedGroup::X25519),
+            (p256_only, tls13, NamedGroup::secp256r1),
+            (ring::default_provider(), tls12, NamedGroup::X25519),
+        ] {
             let server_cfg = tls_config(key.clone()).unwrap();
             let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap()
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth();
@@ -1030,6 +1037,7 @@ mod tests {
                 client.process_new_packets().unwrap();
             }
             assert_eq!(server.negotiated_key_exchange_group().map(|g| g.name()), Some(want));
+            assert_eq!(server.protocol_version(), Some(versions[0].version));
         }
     }
 

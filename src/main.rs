@@ -96,6 +96,8 @@ fn main() -> Result<()> {
         shim::run(std::env::args().skip(1).collect());
     }
     // One TLS provider for every command that talks HTTPS (panel, node, client, joins).
+    // Required: rustls has both ring and aws-lc-rs (the proxy's post-quantum TLS), so without it builder() calls in
+    // hyper-rustls/instant-acme panic.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     match cli.cmd {

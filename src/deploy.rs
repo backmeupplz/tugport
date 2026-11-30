@@ -403,7 +403,7 @@ fn containers(n: usize) -> String {
 async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log: &DeployLog) -> Result<()> {
     let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
-    let old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
+    let mut old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
     let n = crate::autoscale::replicas(app, s);
     let strategy = if !s.spec.ports.is_empty() || s.kind == "database" || s.spec.host_network { Strategy::StopFirst } else { s.spec.rollout.strategy };
     let timeout = health_timeout(s);
@@ -421,19 +421,13 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
         crate::nodes::ship_image(app, node, s, image, &|l| log.line(l)).await?;
     }
 
-    if strategy == Strategy::StopFirst {
-        if !old.is_empty() {
-            log.line(&format!("Stopping the old version ({})", containers(old.len())));
-        }
-        // A failed stop must not end the rollout between stopping the old version and starting the
-        // new one: `stop` kills what it could not stop, and if the old version still runs, the new
-        // one fails to start or to become healthy and the old one keeps serving.
-        for r in &old {
-            if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
-                log.line(&format!("Warning: could not stop {}: {e:#}", r.name));
-            }
-        }
-    }
+    let _turn = if strategy == Strategy::StopFirst {
+        let (turn, listed) = stop_old(app, s, deploy_id, &|l| log.line(l)).await?;
+        old = listed;
+        Some(turn)
+    } else {
+        None
+    };
 
     // (node, container id, container name)
     let mut created: Vec<(String, String, String)> = vec![];
@@ -461,7 +455,8 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
             let _ = runtime::remove(app, node, id, name).await;
         }
         // What ran before (not replicas of a stopped or sleeping service, which stay down).
-        let serving: Vec<&Replica> = old.iter().filter(|r| matches!(r.state.as_str(), "running" | "restarting")).collect();
+        // Nor when it was stopped or put to sleep meanwhile.
+        let serving: Vec<&Replica> = old.iter().filter(|r| matches!(r.state.as_str(), "running" | "restarting") && !crate::nodes::stopped(app, &s.id)).collect();
         if strategy == Strategy::StopFirst && !serving.is_empty() {
             log.line("Starting the previous version again");
             // Nothing serves unless it comes back healthy too, so say so when it doesn't. By the
@@ -471,7 +466,7 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
                 let check = runtime::docker_check(app, &r.node, &r.id).await;
                 let mut was = s.clone();
                 was.spec.health = Health { kind: if check == Some(false) { HealthKind::None } else { HealthKind::Auto }, ..Health::default() };
-                runtime::wait_healthy(app, &was, &r.node, &r.id, &network, timeout, check == Some(true), &|_| {}).await
+                runtime::wait_healthy(app, &was, &r.node, &r.id, &network, timeout, check == Some(true), &|_| log.line(&format!("Waiting for {} to become healthy again...", r.name))).await
             }))
             .await
             .into_iter()
@@ -511,6 +506,35 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
         tokio::spawn(retire(app.clone(), s.id.clone(), retired, drain));
     }
     Ok(())
+}
+
+/// Stop the old version (every replica but `deploy_id`'s) for a stop-first rollout, under the
+/// service's turn, and return the turn for the rollout to hold until it ends, with the old version
+/// as it was listed under the turn. A start, restart, wake-up or health-watcher restart under way
+/// finishes first, and one that comes later acts on what is live by then. Nothing that holds a
+/// turn waits for a deploy.
+pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync)) -> Result<(tokio::sync::OwnedMutexGuard<Option<std::time::Instant>>, Vec<Replica>)> {
+    let gate = crate::sleep::turn(&s.id);
+    let turn = match gate.clone().try_lock_owned() {
+        Ok(turn) => turn,
+        Err(_) => {
+            log("Waiting for another operation on the service to finish");
+            gate.lock_owned().await
+        }
+    };
+    let old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
+    if !old.is_empty() {
+        log(&format!("Stopping the old version ({})", containers(old.len())));
+    }
+    // A failed stop must not end the rollout between stopping the old version and starting the
+    // new one: `stop` kills what it could not stop, and if the old version still runs, the new
+    // one fails to start or to become healthy and the old one keeps serving.
+    for r in &old {
+        if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
+            log(&format!("Warning: could not stop {}: {e:#}", r.name));
+        }
+    }
+    Ok((turn, old))
 }
 
 /// After `drain_s`, remove the containers of the `retired` deploys, retrying for about half an hour.

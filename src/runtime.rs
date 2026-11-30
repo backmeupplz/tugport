@@ -38,7 +38,7 @@ pub fn overlay_name(project: &str) -> String {
 /// containers on it cannot talk to each other.
 const INGRESS: &str = "tp-ingress";
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Default)]
 pub struct Replica {
     pub id: String,
     pub name: String,

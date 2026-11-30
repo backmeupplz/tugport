@@ -1138,7 +1138,7 @@ async fn move_stopped(app: &AppState, s: &Service, node_id: &str) -> Result<bool
     }
     let gate = crate::sleep::turn(&s.id);
     let mut deadline = gate.lock().await;
-    // Deploys don't take the turn: this checks again before writing where it runs, and that
+    // Only stop-first rollouts take the turn: this checks again before writing where it runs, and that
     // the servers it goes to aren't being removed meanwhile (a removal waits only for deploys).
     let unchanged = || -> Result<bool> {
         Ok(stopped(app, &s.id)

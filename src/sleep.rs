@@ -361,6 +361,51 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), asked).await.expect("nothing was asked of Docker");
     }
 
+    /// A stop-first rollout stops the old version only once whatever holds the service's turn
+    /// (a wake-up, a start or restart, the health watcher's restart) is done, and keeps the turn.
+    #[tokio::test]
+    async fn a_stop_first_rollout_waits_for_the_turn() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1"]).await;
+        let held = turn(&id).lock_owned().await;
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let lines: Arc<Mutex<Vec<String>>> = Default::default();
+        let stopping = tokio::spawn({
+            let (app, lines) = (app.clone(), lines.clone());
+            async move { crate::deploy::stop_old(&app, &s, "d2", &|l| util::lock(&lines).push(l.to_string())).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        assert_eq!(util::lock(&lines)[..], ["Waiting for another operation on the service to finish"]);
+        // Started by the holder: listed as running, so a failed rollout starts it again.
+        runtime::start(&app, "local", "c0").await.unwrap();
+        drop(held);
+        let (rollout_turn, old) = stopping.await.unwrap();
+        assert_eq!(actions_of(&actions), ["start c0", "stop c0"]);
+        assert_eq!(old.iter().map(|r| (r.id.as_str(), r.state.as_str())).collect::<Vec<_>>(), [("c0", "running")]);
+        assert!(turn(&id).try_lock().is_err());
+        drop(rollout_turn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The health watcher restarts nothing while a deploy is under way, and restarts what it is
+    /// given otherwise.
+    #[tokio::test]
+    async fn the_health_watcher_leaves_a_deploying_service_alone() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let live = runtime::live_deploy(&app, &id);
+        let reps = runtime::replicas(&app, &id).await.unwrap();
+        let sick: Vec<&runtime::Replica> = reps.iter().collect();
+        app.deployer.set_busy(&id, true);
+        assert_eq!(crate::alerts::restart(&app, &s, live.as_deref(), &sick).await, None);
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        app.deployer.set_busy(&id, false);
+        let names = crate::alerts::restart(&app, &s, live.as_deref(), &sick).await.unwrap();
+        assert_eq!((names.len(), actions_of(&actions)), (1, vec!["restart c0".to_string()]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// While the woken app is not listening yet, its route has no targets and it shows as asleep.
     #[tokio::test]
     async fn requests_wait_until_the_woken_app_answers() {

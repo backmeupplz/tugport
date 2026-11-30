@@ -1,6 +1,6 @@
 [package]
 name = "tugport"
-version = "0.1.56"
+version = "0.1.57"
 edition = "2024"
 license = "MIT"
 description = "Self-hosted deploy platform in one binary"
@@ -36,7 +36,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rust-embed = "8"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

@@ -461,12 +461,21 @@ pub async fn watch(app: AppState) {
     }
 }
 
+/// Hosted sites' TLS, on aws-lc-rs because ring has no ML-KEM (the rest of the binary stays on ring). It offers the
+/// post-quantum hybrid X25519MLKEM768 plus X25519 and the NIST curves for older clients. A TLS 1.3 server takes the
+/// first group in the client's list it supports, so every client that ranks the hybrid first (current browsers,
+/// OpenSSL 3.5+, Go 1.24+) gets it.
+fn tls_config(certs: Arc<dyn rustls::server::ResolvesServerCert>) -> Result<rustls::ServerConfig> {
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certs);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(cfg)
+}
+
 pub async fn serve(app: AppState, http_port: u16, https_port: u16) -> Result<()> {
-    let tls = {
-        let mut cfg = rustls::ServerConfig::builder().with_no_client_auth().with_cert_resolver(Arc::new(Resolver(app.clone())));
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
-    };
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config(Arc::new(Resolver(app.clone())))?));
     let (http_key, https_key) = (format!("proxy:{http_port}"), format!("proxy:{https_port}"));
     let (http, https) = tokio::try_join!(crate::handoff::listener(&http_key, bind(http_port)), crate::handoff::listener(&https_key, bind(https_port)))?;
     tracing::info!("proxy listening on :{http_port} and :{https_port}");
@@ -990,6 +999,39 @@ async fn forward_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_negotiates_post_quantum_and_keeps_x25519() {
+        use rustls::NamedGroup;
+        use rustls::crypto::{aws_lc_rs, ring};
+        let cert = rcgen::generate_simple_self_signed(vec!["site.test".into()]).unwrap();
+        // Signed with a ring key, as the proxy's Resolver serves them
+        let key = Arc::new(rustls::sign::SingleCertAndKey::from(certified_key(&cert.cert.pem(), &cert.signing_key.serialize_pem()).unwrap()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        // A client offering both groups gets the hybrid; a ring client (X25519, P-256, P-384) still connects
+        for (client_provider, want) in [(aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768), (ring::default_provider(), NamedGroup::X25519)] {
+            let server_cfg = tls_config(key.clone()).unwrap();
+            let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            let mut server = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+            let mut client = rustls::ClientConnection::new(Arc::new(client_cfg), "site.test".try_into().unwrap()).unwrap();
+            while client.is_handshaking() || server.is_handshaking() {
+                let mut buf = Vec::new();
+                client.write_tls(&mut buf).unwrap();
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets().unwrap();
+                buf.clear();
+                server.write_tls(&mut buf).unwrap();
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            assert_eq!(server.negotiated_key_exchange_group().map(|g| g.name()), Some(want));
+        }
+    }
 
     #[test]
     fn paths_and_client_ips() {

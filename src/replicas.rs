@@ -270,13 +270,12 @@ pub async fn add(app: &AppState, primary: &Service, placement: Placement) -> Res
     )?;
     // Same credentials as the primary, plus where to find it.
     for (k, v) in store::service_env(app, &primary.id)? {
-        let k = match (eng, k.as_str()) {
-            // Users come from the primary; a replica must not create its own.
-            (Engine::Mongo, "MONGO_INITDB_ROOT_USERNAME") => "MONGO_USER".to_string(),
-            (Engine::Mongo, "MONGO_INITDB_ROOT_PASSWORD") => "MONGO_PASSWORD".to_string(),
-            _ => k,
-        };
-        store::set_env(app, &id, &k, Some(&v))?;
+        if let Some(k) = replica_env_name(eng, &k) {
+            store::set_env(app, &id, k, Some(&v))?;
+        }
+    }
+    if let Some(dir) = replica_pgdata(eng, &image) {
+        store::set_env(app, &id, "PGDATA", Some(dir))?;
     }
     store::set_env(app, &id, "PRIMARY_HOST", Some(&primary.name))?;
     for (target, content) in store::files(app, &primary.id)? {
@@ -316,8 +315,34 @@ pub fn resume(app: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// The primary's settings for a replica: its own volume, no public ports or aliases, and a
-/// start command that follows the primary.
+/// What a replica calls the primary's env var, or `None` when it must not get it.
+fn replica_env_name(eng: Engine, k: &str) -> Option<&str> {
+    match (eng, k) {
+        // Users come from the primary; a replica must not create its own.
+        (Engine::Mongo, "MONGO_INITDB_ROOT_USERNAME") => Some("MONGO_USER"),
+        (Engine::Mongo, "MONGO_INITDB_ROOT_PASSWORD") => Some("MONGO_PASSWORD"),
+        // The primary's could be anywhere; the replica's goes inside its own volume.
+        (Engine::Postgres, "PGDATA") => None,
+        _ => Some(k),
+    }
+}
+
+/// Where a replica's data volume is mounted.
+fn replica_data_dir(eng: Engine, image: &str) -> &'static str {
+    databases::data_dir(eng, image.rsplit_once(':').map(|(_, v)| v).unwrap_or_default())
+}
+
+/// The PGDATA a Postgres replica needs to keep its data in its volume. Postgres 18's default sits
+/// inside its volume at /var/lib/postgresql, but an 18 image whose tag gives no version (a digest,
+/// `latest`) gets the volume at /var/lib/postgresql/data, and its entrypoint refuses to start with
+/// the default PGDATA beside that mount.
+fn replica_pgdata(eng: Engine, image: &str) -> Option<&'static str> {
+    Some(replica_data_dir(eng, image)).filter(|d| eng == Engine::Postgres && *d == "/var/lib/postgresql/data")
+}
+
+/// The primary's settings for a replica: its own volume and none of the primary's (any of them,
+/// or a folder of the server, could hold the primary's data directory; config files stay), no
+/// public ports or aliases, and a start command that follows the primary.
 fn replica_spec(primary: &Service, db: DatabaseSpec, name: &str, image: &str, placement: Placement) -> ServiceSpec {
     let eng = db.engine;
     let mut spec = primary.spec.clone();
@@ -329,9 +354,8 @@ fn replica_spec(primary: &Service, db: DatabaseSpec, name: &str, image: &str, pl
     // The first copy of a large database takes a while.
     spec.rollout.health_timeout_s = 3600;
     spec.database = Some(DatabaseSpec { primary: Some(primary.id.clone()), ..db });
-    let version = image.rsplit_once(':').map(|(_, v)| v).unwrap_or_default();
-    let data = databases::data_dir(eng, version);
-    spec.mounts.retain(|m| m.target() != data);
+    let data = replica_data_dir(eng, image);
+    spec.mounts.retain(|m| matches!(m, Mount::File { .. }));
     spec.mounts.push(Mount::Volume { name: format!("tp-{}-{name}-data", primary.project), target: data.into(), readonly: false });
     let server_id = rand::random::<u32>() % 2_000_000_000 + 2;
     let sh = |script: &str| Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]);
@@ -629,6 +653,36 @@ mod tests {
         let replica = replica_spec(&primary, db, "mg-replica-1", "mongo:8", Placement::default());
         let entry = replica.entrypoint.unwrap().join(" ");
         assert!(!entry.contains("rs.initiate"), "a replica waits to be added: {entry}");
+    }
+
+    #[test]
+    fn a_replica_mounts_none_of_the_primarys_data() {
+        let spec: ServiceSpec = serde_json::from_str(r#"{"database": {"engine": "postgres"}, "mounts": [
+            {"type": "volume", "name": "pg", "target": "/pgdata"},
+            {"type": "bind", "source": "/srv/pg", "target": "/srv/pg"},
+            {"type": "volume", "name": "old", "target": "/var/lib/postgresql/data"},
+            {"type": "file", "target": "/etc/postgresql/postgresql.conf"}]}"#)
+        .unwrap();
+        let primary = Service { id: "p".into(), project_id: "p".into(), project: "shop".into(), name: "db".into(), kind: "database".into(), spec, created_at: 0, updated_at: 0 };
+        let db = database(&primary).unwrap().clone();
+        let replica = replica_spec(&primary, db, "db-replica-1", "postgres:17", Placement::default());
+        let mounts: Vec<_> = replica.mounts.iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+        assert_eq!(
+            mounts,
+            [
+                serde_json::json!({"type": "file", "target": "/etc/postgresql/postgresql.conf"}),
+                serde_json::json!({"type": "volume", "name": "tp-shop-db-replica-1-data", "target": "/var/lib/postgresql/data", "readonly": false}),
+            ]
+        );
+        // Its data stays inside that volume, whatever the primary's PGDATA.
+        assert_eq!(replica_env_name(Engine::Postgres, "PGDATA"), None);
+        assert_eq!(replica_pgdata(Engine::Postgres, "postgres:17"), Some("/var/lib/postgresql/data"));
+        assert_eq!(replica_pgdata(Engine::Postgres, "postgres:18@sha256:0123abcd"), Some("/var/lib/postgresql/data"));
+        assert_eq!(replica_pgdata(Engine::Postgres, "postgres:18"), None, "18's default is inside /var/lib/postgresql");
+        assert_eq!(replica_pgdata(Engine::Mysql, "mysql:8"), None);
+        assert_eq!(replica_env_name(Engine::Postgres, "POSTGRES_PASSWORD"), Some("POSTGRES_PASSWORD"));
+        assert_eq!(replica_env_name(Engine::Mongo, "MONGO_INITDB_ROOT_USERNAME"), Some("MONGO_USER"));
+        assert_eq!(replica_env_name(Engine::Redis, "PGDATA"), Some("PGDATA"));
     }
 
     #[test]

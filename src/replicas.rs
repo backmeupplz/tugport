@@ -118,9 +118,11 @@ impl Binlog {
         if eng == Engine::Mariadb { &MARIADB } else { &MYSQL }
     }
 
-    /// `program` (the client or the dump tool) as root.
+    /// `program` (the client or the dump tool) as root on this container's own server. Without a
+    /// host, a mounted option file's `host=` would send it elsewhere: the seeding load could
+    /// replay the dump into the live primary. Same limits as the backup presets' `-h localhost`.
     fn root(&self, program: &str, args: &str) -> String {
-        format!("MYSQL_PWD=\"${}\" {program} -uroot {args}", self.root_pw)
+        format!("MYSQL_PWD=\"${}\" {program} -h localhost -uroot {args}", self.root_pw)
     }
 
     fn sql(&self, args: &str) -> String {
@@ -714,8 +716,8 @@ mod tests {
     #[test]
     fn binlog_scripts() {
         let (my, maria) = (Binlog::of(Engine::Mysql), Binlog::of(Engine::Mariadb));
-        assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e 'select @@log_bin'"#);
-        assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -E -e 'SHOW SLAVE STATUS'"#);
-        assert_eq!(maria.root(maria.dump, maria.position), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -uroot --master-data=1"#);
+        assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h localhost -uroot -N -e 'select @@log_bin'"#);
+        assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h localhost -uroot -E -e 'SHOW SLAVE STATUS'"#);
+        assert_eq!(maria.root(maria.dump, maria.position), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -h localhost -uroot --master-data=1"#);
     }
 }

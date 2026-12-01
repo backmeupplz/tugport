@@ -301,6 +301,10 @@ impl Restores {
         Ok(Restoring(self))
     }
 
+    pub fn under_way(&self) -> bool {
+        util::lock(&self.0).0 > 0
+    }
+
     /// Wait until no restore is under way; with `close`, let none begin from now on (only right
     /// before a restart that cannot fail any more: nothing opens it again).
     pub async fn finished(&self, close: bool) {

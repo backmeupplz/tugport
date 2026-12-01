@@ -337,7 +337,7 @@ pub fn resume(app: &AppState) -> Result<()> {
         let app = app.clone();
         tokio::spawn(async move {
             let result = copy_again(&app, &primary, &replica).await;
-            settle(&app, &replica.id, result).await;
+            settle(&app, &replica.id, result, None).await;
         });
     }
     Ok(())
@@ -436,7 +436,7 @@ async fn follow(app: AppState, primary_id: String, replica_id: String, deploy_id
         attach(&app, &primary, &replica).await
     }
     .await;
-    settle(&app, &replica_id, result).await;
+    settle(&app, &replica_id, result, None).await;
 }
 
 /// Copy a MySQL primary to its replicas again once a backup was restored into it in place. A dump
@@ -496,7 +496,7 @@ pub async fn reseed(app: &AppState, primary: &Service, volume: Option<&str>, log
             Ok(()) => done.push(r.name.clone()),
             Err(e) => left.push(format!("{} ({e:#})", r.name)),
         }
-        settle(app, &r.id, result).await;
+        settle(app, &r.id, result, None).await;
     }
     let mut out = String::new();
     if !done.is_empty() {
@@ -566,22 +566,31 @@ async fn copy_again(app: &AppState, primary: &Service, r: &Service) -> Result<()
 const RESEED_RESET: &str = "STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;";
 
 /// Record whether a replica follows its primary now, tell when it doesn't, and publish its URL
-/// only while it does.
-async fn settle(app: &AppState, replica_id: &str, result: Result<()>) {
+/// only while it does. With `was`, only if its state still reads that: a claim since then wins.
+async fn settle(app: &AppState, replica_id: &str, result: Result<()>, was: Option<&str>) {
     let Some(replica) = store::service(app, replica_id).ok().flatten() else {
         let _ = app.db.del_state(&state_key(replica_id));
         return;
     };
     let s = &replica;
+    let to = match &result {
+        Ok(()) => "following".to_string(),
+        Err(e) => format!("failed: {e:#}"),
+    };
+    match was {
+        Some(was) if !swap(app, replica_id, was, &to).unwrap_or(false) => return,
+        Some(_) => {}
+        None => {
+            let _ = app.db.set_state(&state_key(replica_id), &to);
+        }
+    }
     match result {
         Ok(()) => {
-            let _ = app.db.set_state(&state_key(replica_id), "following");
             tracing::info!("{}/{} follows its primary", s.project, s.name);
             app.emit("service.status", Some(&s.project_id), Some(&s.id), serde_json::json!({ "event": "replica", "replica": "following" }));
         }
         Err(e) => {
-            let _ = app.db.set_state(&state_key(replica_id), &format!("failed: {e:#}"));
-            tracing::warn!("{}/{} could not start following its primary: {e:#}", s.project, s.name);
+            tracing::warn!("{}/{} does not follow its primary: {e:#}", s.project, s.name);
             crate::notify::event(app, "deploy.failed", &format!("{}/{} is not replicating", s.project, s.name), &format!("{e:#}"), Some(s)).await;
         }
     }
@@ -771,6 +780,82 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
     Ok(var)
 }
 
+/// Look at the MySQL and MariaDB replicas every few minutes: one whose applier stopped (a change it
+/// could not apply) or whose IO thread gave up on its primary reads as following but serves old
+/// data, so it ends failed and its URLs stop leading to it, until both threads run again (a
+/// restart starts them). Once at start too, after an upgrade.
+pub async fn watch(app: AppState) {
+    if let Err(e) = recheck(&app).await {
+        tracing::warn!("checking the replicas: {e:#}");
+    }
+    util::every(300, "checking the replicas", || recheck(&app)).await
+}
+
+/// How [`watch`]'s failures start, so only those flip back: a failed first copy holds no data.
+const STOPPED: &str = "replication stopped";
+
+async fn recheck(app: &AppState) -> Result<()> {
+    // An in-place MySQL restore re-seeds the replicas one by one, and those waiting their turn may
+    // stop on the restored data: the re-seed settles them.
+    let restoring = || crate::backup::RESTORES.under_way();
+    if restoring() {
+        return Ok(());
+    }
+    let replicas = store::services(app, None)?.into_iter().filter(|s| s.spec.database.as_ref().is_some_and(|d| d.primary.is_some() && matches!(d.engine, Engine::Mysql | Engine::Mariadb)));
+    for r in replicas {
+        let was = state(app, &r.id);
+        if was != "following" && !was.starts_with(&format!("failed: {STOPPED}")) {
+            continue;
+        }
+        let b = Binlog::of(database(&r)?.engine);
+        let status = async {
+            let c = runtime::running_replica(app, &r).await?;
+            run(app, &c, &b.sql(&format!("--connect-timeout=10 -E -e '{}'", b.status))).await
+        };
+        // Not running or not answering: nothing to tell yet.
+        let status = match tokio::time::timeout(Duration::from_secs(60), status).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => {
+                tracing::debug!("checking the replication of {}/{}: {e:#}", r.project, r.name);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let result = match (was == "following", replicating(&status)) {
+            // Running services keep the URL they started with.
+            (true, Some(Err(why))) => Err(anyhow!("{STOPPED}: {why}. Restart the services that read from it, so they stop reading old data")),
+            (false, Some(Ok(()))) => Ok(()),
+            _ => continue,
+        };
+        // A re-seed or a promote stops replication on purpose, and changes the state or the spec.
+        let still = store::service(app, &r.id)?.is_some_and(|s| s.spec.database.is_some_and(|d| d.primary.is_some()));
+        if still && !restoring() {
+            settle(app, &r.id, result, Some(&was)).await;
+        }
+    }
+    Ok(())
+}
+
+/// What `SHOW REPLICA STATUS` (or `SLAVE`, with `-E`) says: following when both threads run,
+/// stopped and why when either stopped on an error, otherwise nothing yet (the IO thread reads
+/// `Connecting` while the primary restarts; a `STOP REPLICA` leaves no error).
+fn replicating(status: &str) -> Option<Result<(), String>> {
+    let field = |name: &str| {
+        status.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().trim_start_matches("Replica_").trim_start_matches("Slave_") == name).then(|| v.trim())
+        })
+    };
+    let failed = |which: &str| field(&format!("{which}_Running")).filter(|r| *r == "No").and(field(&format!("Last_{which}_Error"))).filter(|e| !e.is_empty());
+    if let Some(e) = failed("SQL") {
+        return Some(Err(format!("it could not apply a change ({e}); remove it and add it again")));
+    }
+    if let Some(e) = failed("IO") {
+        return Some(Err(format!("it gave up on its primary ({e}); restart it once the primary is back")));
+    }
+    (field("IO_Running") == Some("Yes") && field("SQL_Running") == Some("Yes")).then_some(Ok(()))
+}
+
 fn state_key(replica_id: &str) -> String {
     format!("replica:{replica_id}")
 }
@@ -808,6 +893,19 @@ fn claim(app: &App, replica_id: &str, to: &str) -> Result<Result<Option<String>,
     Ok(Ok(had))
 }
 
+/// Set a replica's state to `to` only while it still reads `was` (no row reads as following),
+/// under the database's lock like [`claim`], so a claim in between keeps its hold.
+fn swap(app: &App, replica_id: &str, was: &str, to: &str) -> Result<bool> {
+    let key = state_key(replica_id);
+    let conn = app.db.conn();
+    let had: Option<String> = conn.query_row("SELECT value FROM state WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+    if had.as_deref().unwrap_or("following") != was {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, to])?;
+    Ok(true)
+}
+
 /// Replication state for the panel: copying, reseeding, promoting, following, or failed with the
 /// reason.
 pub fn state(app: &App, replica_id: &str) -> String {
@@ -817,6 +915,39 @@ pub fn state(app: &App, replica_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Excerpts of `-E` status output taken on mysql:9.7.4 and mariadb:11.8.10.
+    #[test]
+    fn a_stopped_thread_reads_as_stopped() {
+        let my = |io: &str, sql: &str, io_err: &str, sql_err: &str| {
+            format!(
+                "mysql: [Warning] Using a password on the command line interface can be insecure.\n*************************** 1. row ***************************\n             Replica_IO_State: Waiting for source to send event\n           Replica_IO_Running: {io}\n          Replica_SQL_Running: {sql}\n                Last_IO_Error: {io_err}\n               Last_SQL_Error: {sql_err}\n    Replica_SQL_Running_State: \n      Last_IO_Error_Timestamp: \n"
+            )
+        };
+        let applier = "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction 'e17a40ca-ed54-11f1-a96a-0242ac150002:6' at source log binlog.000002, end_log_pos 374.";
+        assert_eq!(replicating(&my("Yes", "Yes", "", "")), Some(Ok(())));
+        assert_eq!(replicating(&my("Connecting", "Yes", "", "")), None, "a primary restarting is no failure");
+        assert_eq!(replicating(&my("Yes", "No", "", applier)), Some(Err(format!("it could not apply a change ({applier}); remove it and add it again"))));
+        let gone = "Error connecting to source 'root@db:3306'. This was attempt 10/10, with a delay of 60 seconds between attempts. Message: Unknown MySQL server host 'db' (-2)";
+        assert_eq!(replicating(&my("No", "Yes", gone, "")), Some(Err(format!("it gave up on its primary ({gone}); restart it once the primary is back"))));
+        assert_eq!(replicating(&my("No", "No", "", "")), None, "stopped on purpose");
+        assert_eq!(replicating(&my("Yes", "Yes", "", "an error it got past")), Some(Ok(())));
+        let maria = "*************************** 1. row ***************************\n              Slave_IO_Running: Yes\n             Slave_SQL_Running: No\n                 Last_IO_Error: \n                Last_SQL_Error: Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062\n       Slave_SQL_Running_State: \n";
+        assert_eq!(replicating(maria), Some(Err("it could not apply a change (Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062); remove it and add it again".into())));
+        assert_eq!(replicating(&maria.replace("Running: No", "Running: Yes")), Some(Ok(())));
+        assert_eq!(replicating(""), None, "not pointed at a primary (a re-seed's reset)");
+    }
+
+    #[test]
+    fn a_check_never_overwrites_a_claim() {
+        let app = crate::app::App::test();
+        assert!(swap(&app, "r", "following", "failed: x").unwrap(), "no state reads as following");
+        assert_eq!(state(&app, "r"), "failed: x");
+        assert!(!swap(&app, "r", "following", "failed: y").unwrap(), "read before it changed");
+        claim(&app, "r", "promoting").unwrap().unwrap();
+        assert!(!swap(&app, "r", "failed: x", "following").unwrap());
+        assert_eq!(state(&app, "r"), "promoting");
+    }
 
     #[test]
     fn a_restart_finds_the_replicas_it_caught_copying() {
@@ -1070,10 +1201,10 @@ mod tests {
         assert!(out.contains("may not hold the restored data") && out.contains("my-replica-1 (") && out.contains("my-replica-2 (it is still taking its first copy") && out.contains("my-replica-3 (it is being promoted)") && out.contains("my-replica-5 (it may be promoted already"), "{out}");
         assert_eq!(vars(&app), Vec::<String>::new(), "a failed replica's URL goes");
 
-        settle(&app, "q", Ok(())).await;
+        settle(&app, "q", Ok(()), None).await;
         assert_eq!(vars(&app), ["MY_READ_URL", "MY_REPLICA_2_URL"], "published once it follows");
         app.db.set_state(&state_key("gone"), "copying").unwrap();
-        settle(&app, "gone", Ok(())).await;
+        settle(&app, "gone", Ok(()), None).await;
         assert_eq!(app.db.get_state(&state_key("gone")).unwrap(), None, "a deleted replica's state goes");
     }
 }

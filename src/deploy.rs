@@ -309,7 +309,7 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
     transition(app, &s, deploy_id, "building", None);
     crate::git::report(app, &s, &d, "pending", "Deploying").await;
     let started = std::time::Instant::now();
-    // A stop-first rollout's turn, which outlives the cancelled rollout until its cleanup is done.
+    // A stop-first rollout's or Compose stack's turn, which outlives a cancel until its cleanup is done.
     let mut turn = None;
     let result = tokio::select! {
         r = execute(app, &s, &d, &log, &mut turn) => r,
@@ -350,7 +350,7 @@ fn summary(d: &Deploy) -> String {
     }
 }
 
-/// A stop-first rollout's hold on the service: its turn, and the old replicas it sent a stop.
+/// A stop-first rollout's or Compose stack's hold on the service: its turn, and the old replicas it sent a stop.
 pub(crate) type Stopping = (crate::sleep::Held, Vec<String>);
 
 /// After a cancel: drop this deploy's containers unless it already took traffic. Under the
@@ -383,7 +383,7 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
 
 async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<Stopping>) -> Result<()> {
     if s.kind == "compose" {
-        return crate::compose::deploy(app, s, d, log).await;
+        return crate::compose::deploy(app, s, d, log, turn).await;
     }
     let image = match (&d.image, &s.spec.source) {
         (Some(image), _) => {

@@ -611,13 +611,13 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
     let path = format!("/{}/{}", s.name, db.dump_file);
     // `restic dump` cannot thaw archived data itself.
     thaw(Command::new("docker"), repo, snapshot, &path, test, log).await?;
-    let (node, container, scratch_name) = if test {
+    let (node, container, scratch_name, _turn) = if test {
         log.line(&format!("Starting a temporary copy of {}…", s.name));
         let (node, id, name) = scratch_database(app, &s).await?;
-        (node, id, Some(name))
+        (node, id, Some(name), None)
     } else {
-        let r = runtime::running_replica(app, &s).await?;
-        (r.node, r.id, None)
+        let (turn, r) = in_place(app, &s, &|l| log.line(l)).await?;
+        (r.node, r.id, None, Some(turn))
     };
     // The temporary copy goes whatever happens from here on.
     let result = async {
@@ -644,6 +644,14 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
         tracing::warn!("removing the test restore {name}: {e:#}");
     }
     result
+}
+
+/// The replica to load a dump into in place, picked under the service's turn, which the load
+/// holds: a stop-first rollout, a stop or a restart waits until it is done, and one that came
+/// first leaves its outcome to be picked.
+pub(crate) async fn in_place(app: &App, s: &store::Service, log: &(dyn Fn(&str) + Sync)) -> Result<(crate::sleep::Held, runtime::Replica)> {
+    let turn = crate::sleep::wait_for_turn(&s.id, log).await;
+    Ok((turn, runtime::running_replica(app, s).await?))
 }
 
 /// A temporary copy of a database service (same image and credentials, empty data) on

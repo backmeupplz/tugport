@@ -18,7 +18,9 @@ use serde_yaml::{Mapping, Value};
 use std::collections::HashMap;
 use tokio::process::Command;
 
-pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> Result<()> {
+/// Deploy the stack. Its start takes the service's turn, which goes in `turn` (for a cancel to
+/// hold until its cleanup is done).
+pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<crate::deploy::Stopping>) -> Result<()> {
     let (dir, file) = match &s.spec.source {
         Source::Compose { yaml } => crate::builder::write_inline(app, s, "docker-compose.yml", yaml)?,
         Source::Git { .. } => {
@@ -49,10 +51,15 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) ->
     std::fs::write(&generated, &yaml)?;
     log.line("Pulling images");
     crate::proc::run_streamed(compose(&["pull", "--ignore-buildable", "--quiet"]), &|l| log.line(l)).await?;
-    if d.no_cache {
-        log.line("Building without the cache and with freshly pulled base images");
-        crate::proc::run_streamed(compose(&["build", "--no-cache", "--pull"]), &|l| log.line(l)).await.context("the build failed")?;
-    }
+    // Built before the service's turn, which a wake-up, a start or a stop waits for. `up` keeps
+    // `--build` (a cache hit by then): without it, a built service with `pull_policy: always`
+    // would run the registry's image instead.
+    log.line(if d.no_cache { "Building without the cache and with freshly pulled base images" } else { "Building" });
+    let build: &[&str] = if d.no_cache { &["build", "--no-cache", "--pull"] } else { &["build"] };
+    crate::proc::run_streamed(compose(build), &|l| log.line(l)).await.context("the build failed")?;
+    // Under the service's turn: not on a volume a restore has the stack stopped for, nor in the
+    // middle of a start or stop.
+    *turn = Some((crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await, vec![]));
     log.line("Starting the stack");
     let line = |l: &str| log.line(l);
     let up = || crate::proc::run_streamed(compose(&["up", "-d", "--build", "--remove-orphans", "--wait", "--wait-timeout", "300"]), &line);

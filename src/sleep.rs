@@ -499,6 +499,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An in-place database restore picks its replica under the service's turn, once whatever
+    /// holds it (here a rollout replacing c0 with c1) is done, and keeps the turn.
+    #[tokio::test]
+    async fn an_in_place_restore_waits_for_the_turn() {
+        let (app, id, _, dir) = asleep_app(free_port().await, 180, &["127.0.0.1", "127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let held = turn(&id).lock_owned().await;
+        let picking = tokio::spawn({
+            let app = app.clone();
+            async move { crate::backup::in_place(&app, &s, &|_| {}).await.map(|(turn, r)| (turn, r.id)) }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!picking.is_finished());
+        runtime::stop(&app, "local", "c0", 30).await.unwrap();
+        runtime::start(&app, "local", "c1").await.unwrap();
+        drop(held);
+        let (load_turn, picked) = picking.await.unwrap().unwrap();
+        assert_eq!(picked, "c1");
+        assert!(turn(&id).try_lock().is_err());
+        drop(load_turn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The autoscaler starts no replica while another operation holds the service's turn, nor
     /// once a deploy is under way, and does not wait for either.
     #[tokio::test]

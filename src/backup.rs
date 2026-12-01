@@ -4,7 +4,7 @@
 //! from the master key.
 
 use crate::app::{App, AppState};
-use crate::model::{Engine, Mount, ServiceSpec};
+use crate::model::{Engine, Health, HealthKind, Mount, ServiceSpec};
 use crate::{databases, runtime, store, util};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
@@ -661,7 +661,7 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
     thaw(Command::new("docker"), repo, snapshot, &path, test, log).await?;
     let (node, container, scratch_name, _turn) = if test {
         log.line(&format!("Starting a temporary copy of {}…", s.name));
-        let (node, id, name) = scratch_database(app, &s).await?;
+        let (node, id, name) = scratch_database(app, &s, db.health).await?;
         (node, id, Some(name), None)
     } else {
         let restoring = RESTORES.begin()?;
@@ -704,19 +704,18 @@ pub(crate) async fn in_place(app: &App, s: &store::Service, log: &(dyn Fn(&str) 
 }
 
 /// A temporary copy of a database service (same image and credentials, empty data) on
-/// the database's server. It gets its own DNS name so nothing can mistake it for the real one.
-async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String, String, String)> {
-    let copy = scratch_copy(s);
+/// the database's server, on no network (see `runtime::create_replica`).
+async fn scratch_database(app: &AppState, s: &store::Service, health: &str) -> Result<(String, String, String)> {
+    let copy = scratch_copy(s, health);
     let crate::model::Source::Image { image } = &s.spec.source else { bail!("databases run from an image") };
-    let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
     let name = runtime::container_name(&copy, runtime::RESTORE_TEST, 1);
     let node = crate::nodes::home(app, s)?;
     crate::nodes::ship_image(app, &node, s, image, &|_| {}).await?;
-    let id = runtime::create_replica(app, &node, &copy, runtime::RESTORE_TEST, 1, image, &img, &network, false).await?;
+    let id = runtime::create_replica(app, &node, &copy, runtime::RESTORE_TEST, 1, image, &img, "none", false).await?;
     let started = async {
         runtime::start(app, &node.id, &id).await?;
-        runtime::wait_healthy(app, &copy, &node.id, &id, &network, Duration::from_secs(120), img.has_healthcheck, &|_| {}).await.context("the temporary database did not start")
+        runtime::wait_healthy(app, &copy, &node.id, &id, "none", Duration::from_secs(120), img.has_healthcheck, &|_| {}).await.context("the temporary database did not start (it runs on no network: a health check or client setting that names another host never passes)")
     }
     .await;
     if let Err(e) = started {
@@ -728,8 +727,11 @@ async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String,
 
 /// The temporary copy's service: it mounts no volume or folder of the server (either could hand it
 /// the real database's data directory; its config files still come from the service's stored ones),
-/// and it gets neither the host's network, privileges nor the Docker socket.
-fn scratch_copy(s: &store::Service) -> store::Service {
+/// and it gets neither the host's network, privileges nor the Docker socket. Without a network
+/// Tugport's own TCP/HTTP probe cannot reach it, so it is checked by the service's health command,
+/// else the preset's (`health`), run against its own server: one that followed `PGHOSTADDR` to the
+/// unreachable real database would never pass.
+fn scratch_copy(s: &store::Service, health: &str) -> store::Service {
     let mut copy = s.clone();
     copy.name = format!("{}-restoretest", s.name);
     copy.spec.mounts.retain(|m| matches!(m, Mount::File { .. }));
@@ -741,6 +743,11 @@ fn scratch_copy(s: &store::Service) -> store::Service {
     copy.spec.host_network = false;
     copy.spec.privileged = false;
     copy.spec.docker_socket = false;
+    copy.spec.health = match s.spec.health.command.as_deref().filter(|_| s.spec.health.kind == HealthKind::Command) {
+        Some(own) => Health { command: Some(databases::local(own)), ..s.spec.health.clone() },
+        // The preset's timings too: a fresh database's first start takes a while.
+        None => Health::database(&databases::local(health)),
+    };
     copy
 }
 
@@ -919,8 +926,14 @@ mod tests {
             {"type":"file","target":"/etc/postgresql/postgresql.conf"}]}"#;
         let s = store::Service { kind: "database".into(), spec: serde_json::from_str(spec).unwrap(), id: "s".into(), project_id: "p".into(), project: "shop".into(), name: "db".into(), created_at: 0, updated_at: 0 };
         assert_eq!((s.spec.mounts.len(), s.spec.host_network, s.spec.privileged, s.spec.docker_socket), (3, true, true, true));
-        let copy = scratch_copy(&s);
+        let copy = scratch_copy(&s, "pg_isready");
         assert_eq!(copy.name, "db-restoretest");
+        // Checked by a command against its own server: no TCP/HTTP probe reaches a copy on no network.
+        assert_eq!(copy.spec.health, Health::database(&databases::local("pg_isready")));
+        let mut own = s.clone();
+        own.spec.health.kind = HealthKind::Command;
+        own.spec.health.command = Some("pg_isready -h 127.0.0.1".into());
+        assert_eq!(scratch_copy(&own, "pg_isready").spec.health.command, Some(databases::local("pg_isready -h 127.0.0.1")));
         assert_eq!(copy.spec.mounts.iter().map(Mount::target).collect::<Vec<_>>(), ["/etc/postgresql/postgresql.conf"]);
         assert!(!copy.spec.host_network && !copy.spec.privileged && !copy.spec.docker_socket);
         // Labelled as no service, so listing the database's replicas (by its service label) leaves

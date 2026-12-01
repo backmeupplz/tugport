@@ -560,7 +560,10 @@ fn healthcheck(h: &Health) -> Option<HealthConfig> {
 pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id: &str, replica: u32, image: &str, img: &ImageInfo, network: &str, publish_ports: bool) -> Result<String> {
     let spec = &s.spec;
     let name = container_name(s, deploy_id, replica);
-    let multi = crate::nodes::mesh_enabled(app);
+    // A test restore's copy is on no network: nothing in it (its env, a mounted client config or
+    // hosts file) can reach the real database or anything else; Tugport reaches it through `docker exec`.
+    let isolated = deploy_id == RESTORE_TEST;
+    let multi = crate::nodes::mesh_enabled(app) && !isolated;
     if multi && !spec.host_network {
         ensure_ingress(&node.docker).await?;
     }
@@ -613,7 +616,9 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
         privileged: Some(spec.privileged),
         // With several networks Docker cannot attach an overlay that has no containers on
         // this server yet as the first one; the local ingress bridge always can be.
-        network_mode: Some(if spec.host_network {
+        network_mode: Some(if isolated {
+            "none".into()
+        } else if spec.host_network {
             "host".into()
         } else if multi {
             INGRESS.into()
@@ -624,10 +629,10 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
         port_bindings: non_empty(port_bindings),
         device_requests,
         devices,
-        extra_hosts: Some(vec!["host.docker.internal:host-gateway".into()]),
+        extra_hosts: (!isolated).then(|| vec!["host.docker.internal:host-gateway".into()]),
         ..Default::default()
     };
-    let networking = (!spec.host_network).then(|| {
+    let networking = (!spec.host_network && !isolated).then(|| {
         let aliases = aliases(s);
         let mut endpoints: HashMap<String, EndpointSettings> = std::iter::once(network)
             .chain(spec.networks.iter().map(String::as_str))

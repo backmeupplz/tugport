@@ -1509,6 +1509,49 @@ mod tests {
         assert_eq!(app.db.get_state("nodes:s").unwrap().as_deref(), Some("n1"), "still placed there");
     }
 
+    /// A test restore's copy is on no network, even with servers in a mesh or the service on the host's network;
+    /// a deploy's replica is on its own.
+    #[tokio::test]
+    async fn a_restore_copy_has_no_network() {
+        use std::sync::{Arc, Mutex};
+        let bodies = Arc::new(Mutex::new(vec![]));
+        let seen = bodies.clone();
+        let api = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+            let seen = seen.clone();
+            async move {
+                if uri.path().ends_with("/containers/create") {
+                    crate::util::lock(&seen).push(serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default());
+                }
+                axum::Json(serde_json::json!({ "Id": "c1", "Warnings": [] }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let docker = bollard::Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+        let app = App::test();
+        std::fs::create_dir_all(app.paths.run.join("secrets")).unwrap();
+        app.db.set_state("mesh", "{}").unwrap();
+        let node = super::NodeHandle { id: "local".into(), name: "local".into(), mesh_ip: None, local: true, ingress: true, docker, secret: None, region: None, labels: Default::default() };
+        let s = crate::store::Service { kind: "database".into(), spec: serde_json::from_str(r#"{"source":{"type":"image","image":"postgres:17"},"host_network":true,"health":{"kind":"command","command":"pg_isready"}}"#).unwrap(), id: "s".into(), project_id: "p".into(), project: "shop".into(), name: "db".into(), created_at: 0, updated_at: 0 };
+        let img = runtime::ImageInfo { entrypoint: vec![], cmd: vec!["postgres".into()], has_healthcheck: false, exposed: vec![] };
+        let mut bridged = s.clone();
+        bridged.spec.host_network = false;
+        runtime::create_replica(&app, &node, &s, runtime::RESTORE_TEST, 1, "postgres:17", &img, "none", false).await.unwrap();
+        runtime::create_replica(&app, &node, &bridged, runtime::RESTORE_TEST, 1, "postgres:17", &img, "none", false).await.unwrap();
+        runtime::create_replica(&app, &node, &bridged, "d1", 1, "postgres:17", &img, "tpm-shop", false).await.unwrap();
+        let bodies = crate::util::lock(&bodies).clone();
+        for copy in &bodies[..2] {
+            assert_eq!(copy["HostConfig"]["NetworkMode"], "none");
+            assert!(copy["NetworkingConfig"].is_null() && copy["HostConfig"]["ExtraHosts"].is_null(), "{copy}");
+            // Checked by Docker running its command, not by a probe that would need an address.
+            assert_eq!(copy["Healthcheck"]["Test"][0], "CMD", "{copy}");
+        }
+        let live = &bodies[2];
+        assert_eq!(live["HostConfig"]["NetworkMode"], "tp-ingress");
+        assert!(live["NetworkingConfig"]["EndpointsConfig"]["tpm-shop"].is_object(), "{live}");
+    }
+
     /// A fake Docker holding `containers`, which it lists (GET /containers/json), creates
     /// (as "created") and removes. It records "create"/"start"/"stop"/"remove" with the container.
     async fn fake_docker(containers: Vec<serde_json::Value>, actions: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> bollard::Docker {

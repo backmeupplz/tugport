@@ -24,8 +24,9 @@ pub struct Preset {
 /// cleared, so it reaches the container's own server: a service that sets `PGHOST` to its own name
 /// would otherwise send a test restore's `pg_restore --clean` to the live database. Every command
 /// Tugport itself runs against a database through `docker exec` (dumps, restores, counts, replica
-/// setup) goes through this; health checks and the user's console don't. A host that can only be
-/// the container (one socket folder, loopback) stays, but not a list, which libpq falls through.
+/// setup) goes through this, and so does a test restore copy's health check; the live service's
+/// health checks and the user's console don't. A host that can only be the container (one socket
+/// folder, loopback) stays, but not a list, which libpq falls through.
 /// Ports stay too: the server listens on `PGPORT`/`MYSQL_TCP_PORT` as well.
 pub fn local(script: &str) -> String {
     let keep = |v: &str| format!("case \"${{{v}-}}\" in *,*) unset {v} ;; /*|localhost|127.0.0.1|::1) ;; *) unset {v} ;; esac\n");

@@ -680,6 +680,12 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
         })
         .await?;
         if !test {
+            // The dump keeps the load out of MySQL's binary log (as replicated, its `mysql` tables
+            // would stop the replicas), so they keep the old data.
+            let replicas: Vec<String> = if engine == Engine::Mysql { crate::replicas::of(app, &s.id).unwrap_or_else(|e| { log.line(&format!("Could not list the replicas of {}: {e:#}", s.name)); vec![] }).into_iter().map(|r| r.name).collect() } else { vec![] };
+            if !replicas.is_empty() {
+                return Ok(format!("Restored in place. Its replicas ({}) still hold the old data: remove them and add them again.", replicas.join(", ")));
+            }
             return Ok("Restored in place.".to_string());
         }
         log.line("Counting what the copy holds…");

@@ -53,7 +53,12 @@ pub fn preset(engine: Engine) -> Preset {
             repo: "mysql", fallback_version: "9", port: 3306,
             health: "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent",
             dump: "mysqldump -h localhost --single-transaction --routines --triggers --all-databases -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
-            restore: "mysql -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
+            // A server with GTIDs dumps `SET @@GLOBAL.GTID_PURGED=…` (one statement before any
+            // CREATE, maybe over several lines), which its own server refuses (ERROR 3546: they
+            // overlap what it ran already), so the restore drops it; a routine's body keeps its own.
+            // Resetting the GTIDs instead would wipe the binary logs its replicas read.
+            // A pipe returns only mysql's status, so a failed filter sends mysql a bad statement to fail on.
+            restore: "command -v awk >/dev/null || { echo 'restoring needs awk in the image' >&2; exit 1; }\n{ awk '!body && /^SET @@GLOBAL.GTID_PURGED=/ { skip = 1 } skip && /^(CREATE|USE|DELIMITER|--)/ { skip = 0 } skip { skip = !/;\\r?$/; next } /^(CREATE|USE|DELIMITER)/ { body = 1 } 1' || printf '\\n%s\\n' 'tugport: the GTID filter failed, so the restore stopped;'; } | mysql -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
             count: "mysql -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -e \"select count(*) from information_schema.tables where table_schema not in ('mysql','sys','information_schema','performance_schema')\"",
             dump_file: "dump.sql", password_var: "MYSQL_PASSWORD",
         },
@@ -187,6 +192,29 @@ mod tests {
         // Hosts that can only be the container itself still steer the client to its server.
         let own = [("PGHOST", "/tmp"), ("PGHOSTADDR", "127.0.0.1"), ("MYSQL_HOST", "localhost"), ("MARIADB_HOST", "::1"), ("PGPORT", "5432"), ("MYSQL_TCP_PORT", "3306")];
         assert_eq!(run(&own), "/tmp|127.0.0.1||localhost|::1|5432|3306\nsecond\n");
+    }
+
+    /// The MySQL restore drops the dump's GTID_PURGED statements, on one line or several, and nothing else.
+    #[test]
+    fn mysql_restore_drops_gtid_purged() {
+        let filter = preset(Engine::Mysql).restore.replace("mysql -h localhost", "cat #");
+        let body = "CREATE PROCEDURE p()\nBEGIN\nSET @@GLOBAL.GTID_PURGED=@v; -- c\nSELECT 2;\nEND ;;\n";
+        let dump = format!("SET @@SESSION.SQL_LOG_BIN= 0;\nSET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'a:1-9';\nSET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'a:1-9,\nb:1-3';\nUNLOCK TABLES;\n{body}");
+        let run = |dump: &str| {
+            let mut sh = std::process::Command::new("sh").args(["-c", &filter]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            std::io::Write::write_all(&mut sh.stdin.take().unwrap(), dump.as_bytes()).unwrap();
+            let out = sh.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(&dump), format!("SET @@SESSION.SQL_LOG_BIN= 0;\nUNLOCK TABLES;\n{body}"));
+        // CRLF ends it too, and one that never ends stops at the next header line, which is kept.
+        let out = run("SET @@GLOBAL.GTID_PURGED='a:1-9';\r\nX;\nSET @@GLOBAL.GTID_PURGED='a:1-9'\n-- c\nUSE `d`;\n");
+        assert_eq!(out, "X;\n-- c\nUSE `d`;\n");
+        // A filter that fails ends the stream with a statement mysql refuses.
+        let failed = filter.replace("awk '!body", "awk 'BEGIN { exit 2 } !body");
+        let out = std::process::Command::new("sh").args(["-c", &failed]).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\ntugport: the GTID filter failed"));
     }
 
     #[test]

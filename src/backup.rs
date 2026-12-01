@@ -739,10 +739,13 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
         log.run(restic_on(cli, repo, &[mount], &["restore", "--json", snapshot, "--target", "/", "--include", &path])).await
     }
     .await;
-    for r in stopped {
-        log.line(&format!("Starting {} again…", r.name));
-        if let Err(e) = runtime::start(app, &r.node, &r.id).await {
-            tracing::warn!("starting {} again after restoring {what}: {e:#}", r.name);
+    if let (Some(sid), false) = (&j.service_id, stopped.is_empty()) {
+        log.line(&format!("Starting {} again…", stopped.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")));
+        // Not while a stop-first rollout has the old version down, nor once it replaced it.
+        let ids: Vec<String> = stopped.iter().map(|r| r.id.clone()).collect();
+        let down = ids.len() - crate::nodes::start_again(app, sid, &ids).await;
+        if down > 0 {
+            log.line(&format!("{down} of them stayed down: the service was stopped or deployed meanwhile, or they did not start"));
         }
     }
     // Restarted containers may have new addresses, also when the restore failed.

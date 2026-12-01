@@ -863,6 +863,34 @@ pub fn stopped(app: &App, service_id: &str) -> bool {
     app.db.state::<String>(&format!("stopped:{service_id}")).is_some() || crate::sleep::is_asleep(app, service_id)
 }
 
+/// Start `ids` again where they are still down containers of the live version (any before the
+/// first deploy) and nobody stopped the service or put it to sleep; how many started. Under the
+/// service's turn, decided only once it has it: a stop-first rollout holds the turn while its
+/// old version is down, and starting that would take the new version's ports.
+pub(crate) async fn start_again(app: &App, service_id: &str, ids: &[String]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let gate = crate::sleep::turn(service_id);
+    let _turn = gate.lock().await;
+    let (live, stopped) = (runtime::live_deploy(app, service_id), stopped(app, service_id));
+    let reps = match runtime::replicas(app, service_id).await {
+        Ok(reps) => reps,
+        Err(e) => {
+            tracing::warn!("starting containers of {service_id} again: {e:#}");
+            return 0;
+        }
+    };
+    let mut started = 0;
+    for r in reps.iter().filter(|r| ids.contains(&r.id) && crate::secrets::should_start(&r.state, &r.deploy, live.as_deref(), stopped)) {
+        match runtime::start(app, &r.node, &r.id).await {
+            Ok(()) => started += 1,
+            Err(e) => tracing::warn!("starting {} again: {e:#}", r.name),
+        }
+    }
+    started
+}
+
 /// A server came back, perhaps rebooted, which empties the secrets in its /run: send them
 /// again, start what should run, and remove containers that were replaced meanwhile.
 async fn restore(app: &AppState, node: &NodeHandle) -> Result<()> {
@@ -870,7 +898,7 @@ async fn restore(app: &AppState, node: &NodeHandle) -> Result<()> {
     let services: HashMap<String, Service> = store::services(app, None)?.into_iter().map(|s| (s.id.clone(), s)).collect();
     let filters = runtime::managed();
     let list = node.docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(filters), ..Default::default() })).await?;
-    let mut started = 0;
+    let mut down: HashMap<String, Vec<String>> = HashMap::new();
     for c in list {
         let labels = c.labels.unwrap_or_default();
         let (Some(id), Some(sid)) = (c.id, labels.get(runtime::L_SERVICE)) else { continue };
@@ -896,16 +924,28 @@ async fn restore(app: &AppState, node: &NodeHandle) -> Result<()> {
         if !placed_there(app, &s.id, &node.id)? {
             continue;
         }
-        put_secrets(app, node, &name, s).await?;
-        let running = c.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
-        if !running && !stopped(app, &s.id) {
-            runtime::start(app, &node.id, &id).await?;
-            started += 1;
+        // Without them it would fail on the missing mounts. Stop here (a server that stopped
+        // answering would make every container wait out the timeout, and the health checks of
+        // every server with them), but start what already has its secrets.
+        if let Err(e) = put_secrets(app, node, &name, s).await {
+            tracing::warn!("restoring {} on {}: {e:#}", name, node.name);
+            break;
+        }
+        if c.state != Some(bollard::models::ContainerSummaryStateEnum::RUNNING) {
+            down.entry(s.id.clone()).or_default().push(id);
         }
     }
-    if started > 0 {
-        tracing::info!("started {started} containers again on {}", node.name);
-        crate::proxy::reload(app);
+    // In the background: a rollout can hold the service's turn for minutes, and the health
+    // checks of every server wait for this.
+    for (sid, ids) in down {
+        let (app, name) = (app.clone(), node.name.clone());
+        tokio::spawn(async move {
+            let started = start_again(&app, &sid, &ids).await;
+            if started > 0 {
+                tracing::info!("started {started} containers again on {name}");
+                crate::proxy::reload(&app);
+            }
+        });
     }
     Ok(())
 }

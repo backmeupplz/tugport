@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 /// current wake-up gives up; once that has passed, requests that waited for it try once and
 /// fail fast instead of each waiting as long again, and one that came later starts it anew.
 type Turn = Arc<tokio::sync::Mutex<Option<Instant>>>;
+/// A held turn.
+pub type Held = tokio::sync::OwnedMutexGuard<Option<Instant>>;
 static TURNS: LazyLock<Mutex<HashMap<String, Turn>>> = LazyLock::new(Default::default);
 /// When this process started: services count as busy until then.
 static STARTED: LazyLock<i64> = LazyLock::new(util::now);
@@ -255,8 +257,9 @@ mod tests {
         (app, id, actions, dir)
     }
 
-    /// `asleep_app` whose fake Docker finishes a start only while the returned lock is not
-    /// held for writing (it records the start on arrival).
+    /// `asleep_app` whose fake Docker answers a start, restart or stop only while the returned
+    /// lock is not held for writing (it records each on arrival; like Docker's, a stopping
+    /// container shows running until the stop is answered).
     async fn asleep_app_held(port: u16, timeout_s: u32, ips: &'static [&'static str]) -> (AppState, String, Arc<Mutex<Vec<String>>>, std::path::PathBuf, Arc<tokio::sync::RwLock<()>>) {
         let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
@@ -286,6 +289,7 @@ mod tests {
                         let _ = held.read().await;
                         util::lock(&running).insert(c.clone());
                     } else {
+                        let _ = held.read().await;
                         util::lock(&running).remove(&c);
                     }
                     return axum::http::StatusCode::NO_CONTENT.into_response();
@@ -371,7 +375,11 @@ mod tests {
         let lines: Arc<Mutex<Vec<String>>> = Default::default();
         let stopping = tokio::spawn({
             let (app, lines) = (app.clone(), lines.clone());
-            async move { crate::deploy::stop_old(&app, &s, "d2", &|l| util::lock(&lines).push(l.to_string())).await.unwrap() }
+            async move {
+                let mut held = None;
+                let old = crate::deploy::stop_old(&app, &s, "d2", &|l| util::lock(&lines).push(l.to_string()), &mut held).await.unwrap();
+                (held.unwrap(), old)
+            }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(actions_of(&actions), Vec::<String>::new());
@@ -384,6 +392,69 @@ mod tests {
         assert_eq!(old.iter().map(|r| (r.id.as_str(), r.state.as_str())).collect::<Vec<_>>(), [("c0", "running")]);
         assert!(turn(&id).try_lock().is_err());
         drop(rollout_turn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Containers started again (a server back, a volume restored) wait for the service's turn,
+    /// and only those of the live version start once they have it.
+    #[tokio::test]
+    async fn starting_again_waits_for_the_turn_and_skips_a_replaced_version() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        let held = turn(&id).lock_owned().await;
+        let starting = tokio::spawn({
+            let (app, id) = (app.clone(), id.clone());
+            async move { crate::nodes::start_again(&app, &id, &["c0".into()]).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        // The rollout that held the turn replaced it.
+        app.db.set_state(&format!("live:{id}"), "d2").unwrap();
+        drop(held);
+        assert_eq!(starting.await.unwrap(), 0);
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        assert_eq!(crate::nodes::start_again(&app, &id, &["c0".into()]).await, 1);
+        assert_eq!(actions_of(&actions), ["start c0"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stop-first rollout cancelled while it stops the old version keeps the turn until its
+    /// cleanup waited for the stop and started the old version again: a start waiting meanwhile
+    /// finds it running.
+    #[tokio::test]
+    async fn a_cancelled_rollout_cleans_up_under_its_turn() {
+        let (app, id, actions, dir, hold) = asleep_app_held(free_port().await, 180, &["127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        util::lock(&actions).clear();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let mut held = None;
+        // Cancelled while Docker stops the old version.
+        let stopping = hold.clone().write_owned().await;
+        tokio::select! {
+            _ = crate::deploy::stop_old(&app, &s, "d2", &|_| {}, &mut held) => panic!("the stop was answered"),
+            _ = first_action(&actions) => {}
+        }
+        assert!(held.is_some() && turn(&id).try_lock().is_err());
+        let starting = tokio::spawn({
+            let (app, id) = (app.clone(), id.clone());
+            async move { crate::nodes::start_again(&app, &id, &["c0".into()]).await }
+        });
+        // The cleanup lists c0 while it still shows running.
+        let cleanup = tokio::spawn({
+            let (app, s) = (app.clone(), s.clone());
+            async move { crate::deploy::cleanup_after_cancel(&app, &s, "d2", held).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(actions_of(&actions), ["stop c0", "stop c0"]);
+        drop(stopping);
+        cleanup.await.unwrap();
+        assert_eq!(starting.await.unwrap(), 0);
+        assert_eq!(actions_of(&actions), ["stop c0", "stop c0", "start c0"]);
+        assert_eq!(runtime::replicas(&app, &id).await.unwrap().iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["running"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

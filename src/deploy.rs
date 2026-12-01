@@ -309,10 +309,14 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
     transition(app, &s, deploy_id, "building", None);
     crate::git::report(app, &s, &d, "pending", "Deploying").await;
     let started = std::time::Instant::now();
+    // A stop-first rollout's turn, which outlives the cancelled rollout until its cleanup is done.
+    let mut turn = None;
     let result = tokio::select! {
-        r = execute(app, &s, &d, &log) => r,
+        r = execute(app, &s, &d, &log, &mut turn) => r,
         _ = token.cancelled() => Err(anyhow!("cancelled")),
     };
+    let cancelled = result.is_err() && token.is_cancelled();
+    let turn = turn.filter(|_| cancelled);
     match result {
         Ok(()) => {
             log.line(&format!("Live after {:.1}s.", started.elapsed().as_secs_f32()));
@@ -320,9 +324,9 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
             crate::git::report(app, &s, &d, "success", "Live").await;
             crate::notify::event(app, "deploy.succeeded", &format!("{}/{} deployed", s.project, s.name), &summary(&d), Some(&s)).await;
         }
-        Err(e) if token.is_cancelled() => {
+        Err(e) if cancelled => {
             log.line("Cancelled.");
-            cleanup_after_cancel(app, &s, deploy_id).await;
+            cleanup_after_cancel(app, &s, deploy_id, turn).await;
             transition(app, &s, deploy_id, "cancelled", None);
             crate::git::report(app, &s, &d, "failure", "Cancelled").await;
             tracing::debug!("deploy {deploy_id} cancelled: {e}");
@@ -346,22 +350,36 @@ fn summary(d: &Deploy) -> String {
     }
 }
 
-/// After a cancel: drop this deploy's containers unless it already took traffic.
-async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str) {
+/// After a cancel: drop this deploy's containers unless it already took traffic. Under the
+/// rollout's turn if it had one, or the service's: a start or restart in between would start
+/// the old version next to the new one, or one that is about to go.
+pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<crate::sleep::Held>) {
+    // The rollout's turn means it may have begun stopping the old version: a cancel restarts it.
+    let stopping = turn.is_some();
+    let _turn = match turn {
+        Some(turn) => turn,
+        None => crate::sleep::turn(&s.id).lock_owned().await,
+    };
     let live = runtime::live_deploy(app, &s.id);
     let went_live = live.as_deref() == Some(deploy_id);
     for r in runtime::replicas(app, &s.id).await.unwrap_or_default() {
         // A deploy that went live keeps its containers; one that never took traffic loses them.
         if went_live != (r.deploy == deploy_id) {
             let _ = runtime::stop_and_remove(app, &r, 10).await;
-        } else if !went_live && live.as_deref() == Some(r.deploy.as_str()) && r.state != "running" && !crate::nodes::stopped(app, &s.id) {
-            // A stop-first rollout cancelled after stopping the live version: start it again.
+        } else if !went_live && live.as_deref() == Some(r.deploy.as_str()) && !crate::nodes::stopped(app, &s.id) {
+            // A stop-first rollout cancelled after stopping the live version: start it again. Docker
+            // finishes a stop whose call was dropped, and shows the container running until then.
+            if stopping {
+                let _ = runtime::stop(app, &r.node, &r.id, 30).await;
+            } else if r.state == "running" {
+                continue;
+            }
             let _ = runtime::start(app, &r.node, &r.id).await;
         }
     }
 }
 
-async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> Result<()> {
+async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<crate::sleep::Held>) -> Result<()> {
     if s.kind == "compose" {
         return crate::compose::deploy(app, s, d, log).await;
     }
@@ -388,7 +406,7 @@ async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> Re
     };
     app.db.exec("UPDATE deploys SET image = ?1 WHERE id = ?2", params![image, d.id])?;
     transition(app, s, &d.id, "deploying", None);
-    rollout(app, s, &d.id, &image, log).await
+    rollout(app, s, &d.id, &image, log, turn).await
 }
 
 fn health_timeout(s: &Service) -> Duration {
@@ -399,8 +417,8 @@ fn containers(n: usize) -> String {
     format!("{n} container{}", if n == 1 { "" } else { "s" })
 }
 
-/// Replace the running replicas with `image`.
-async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log: &DeployLog) -> Result<()> {
+/// Replace the running replicas with `image`. A stop-first rollout puts the service's turn in `turn`.
+async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log: &DeployLog, turn: &mut Option<crate::sleep::Held>) -> Result<()> {
     let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
     let mut old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
@@ -421,13 +439,9 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
         crate::nodes::ship_image(app, node, s, image, &|l| log.line(l)).await?;
     }
 
-    let _turn = if strategy == Strategy::StopFirst {
-        let (turn, listed) = stop_old(app, s, deploy_id, &|l| log.line(l)).await?;
-        old = listed;
-        Some(turn)
-    } else {
-        None
-    };
+    if strategy == Strategy::StopFirst {
+        old = stop_old(app, s, deploy_id, &|l| log.line(l), turn).await?;
+    }
 
     // (node, container id, container name)
     let mut created: Vec<(String, String, String)> = vec![];
@@ -509,19 +523,20 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
 }
 
 /// Stop the old version (every replica but `deploy_id`'s) for a stop-first rollout, under the
-/// service's turn, and return the turn for the rollout to hold until it ends, with the old version
-/// as it was listed under the turn. A start, restart, wake-up or health-watcher restart under way
+/// service's turn, which goes in `held` as soon as it is taken (for the rollout to hold until it
+/// ends, and a cancel until its cleanup is done), and return the old version as it was listed
+/// under the turn. A start, restart, wake-up or health-watcher restart under way
 /// finishes first, and one that comes later acts on what is live by then. Nothing that holds a
 /// turn waits for a deploy.
-pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync)) -> Result<(tokio::sync::OwnedMutexGuard<Option<std::time::Instant>>, Vec<Replica>)> {
+pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync), held: &mut Option<crate::sleep::Held>) -> Result<Vec<Replica>> {
     let gate = crate::sleep::turn(&s.id);
-    let turn = match gate.clone().try_lock_owned() {
+    *held = Some(match gate.clone().try_lock_owned() {
         Ok(turn) => turn,
         Err(_) => {
             log("Waiting for another operation on the service to finish");
             gate.lock_owned().await
         }
-    };
+    });
     let old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
     if !old.is_empty() {
         log(&format!("Stopping the old version ({})", containers(old.len())));
@@ -534,7 +549,7 @@ pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn
             log(&format!("Warning: could not stop {}: {e:#}", r.name));
         }
     }
-    Ok((turn, old))
+    Ok(old)
 }
 
 /// After `drain_s`, remove the containers of the `retired` deploys, retrying for about half an hour.

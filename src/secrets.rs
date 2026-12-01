@@ -71,18 +71,17 @@ pub async fn rematerialize(app: &App) -> Result<usize> {
         let files = crate::store::files(app, &s.id)?;
         let live = crate::runtime::live_deploy(app, &s.id);
         let stopped = crate::nodes::stopped(app, &s.id);
+        let mut down = vec![];
         // Other servers keep their own; the panel sends them again after a reboot there.
         for r in crate::runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.node == "local") {
             materialize(app, &r.name, &env)?;
             materialize_files(app, &r.name, &files)?;
             n += 1;
             if should_start(&r.state, &r.deploy, live.as_deref(), stopped) {
-                match crate::runtime::start(app, "local", &r.id).await {
-                    Ok(()) => started += 1,
-                    Err(e) => tracing::warn!("starting {} again: {e:#}", r.name),
-                }
+                down.push(r.id);
             }
         }
+        started += crate::nodes::start_again(app, &s.id, &down).await;
     }
     if started > 0 {
         tracing::info!("started {started} containers that could not start before their secrets were back");
@@ -92,7 +91,7 @@ pub async fn rematerialize(app: &App) -> Result<usize> {
 
 /// A container of the live deploy (any before the first deploy) that is down although
 /// nobody stopped the service and it is not asleep.
-fn should_start(state: &str, deploy: &str, live: Option<&str>, stopped: bool) -> bool {
+pub(crate) fn should_start(state: &str, deploy: &str, live: Option<&str>, stopped: bool) -> bool {
     matches!(state, "exited" | "created") && !stopped && live.is_none_or(|l| l == deploy)
 }
 

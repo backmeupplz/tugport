@@ -243,6 +243,10 @@ pub async fn add(app: &AppState, primary: &Service, placement: Placement) -> Res
     if db.primary.is_some() {
         bail!("{} is itself a replica; add replicas to its primary", primary.name);
     }
+    if primary.spec.host_network {
+        // A replica finds its primary by name on the project network, which the host's is not.
+        bail!("{} uses the server's network, so a replica could not reach it; turn that off first", primary.name);
+    }
     let Source::Image { image } = &primary.spec.source else { bail!("databases run from an image") };
     let image = image.clone();
     prepare_primary(app, primary, eng).await?;
@@ -351,6 +355,12 @@ fn replica_spec(primary: &Service, db: DatabaseSpec, name: &str, image: &str, pl
     spec.ports.clear();
     spec.autoscale = None;
     spec.sleep = None;
+    // It joins the project network to reach PRIMARY_HOST and nothing else: on the host's network
+    // it could not take the engine's port, and the Docker socket would reach the primary's data.
+    spec.networks.clear();
+    spec.host_network = false;
+    spec.privileged = false;
+    spec.docker_socket = false;
     // The first copy of a large database takes a while.
     spec.rollout.health_timeout_s = 3600;
     spec.database = Some(DatabaseSpec { primary: Some(primary.id.clone()), ..db });
@@ -683,6 +693,16 @@ mod tests {
         assert_eq!(replica_env_name(Engine::Postgres, "POSTGRES_PASSWORD"), Some("POSTGRES_PASSWORD"));
         assert_eq!(replica_env_name(Engine::Mongo, "MONGO_INITDB_ROOT_USERNAME"), Some("MONGO_USER"));
         assert_eq!(replica_env_name(Engine::Redis, "PGDATA"), Some("PGDATA"));
+    }
+
+    #[test]
+    fn a_replica_gets_none_of_the_primarys_host_access() {
+        let spec = r#"{"database": {"engine": "postgres"}, "host_network": true, "privileged": true, "docker_socket": true, "networks": ["edge"]}"#;
+        let primary = Service { id: "p".into(), project_id: "p".into(), project: "shop".into(), name: "db".into(), kind: "database".into(), spec: serde_json::from_str(spec).unwrap(), created_at: 0, updated_at: 0 };
+        assert!(primary.spec.host_network && primary.spec.privileged && primary.spec.docker_socket && !primary.spec.networks.is_empty());
+        let db = database(&primary).unwrap().clone();
+        let r = replica_spec(&primary, db, "db-replica-1", "postgres:17", Placement::default());
+        assert!(!r.host_network && !r.privileged && !r.docker_socket && r.networks.is_empty());
     }
 
     #[test]

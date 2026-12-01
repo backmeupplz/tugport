@@ -78,13 +78,19 @@ struct Binlog {
     dump: &'static str,
     /// Dump flag that writes where the copy starts following.
     position: &'static str,
+    /// Reads that place back for `start` (as `$at`): a host given alone drops it. Empty when the
+    /// place is a GTID position, which the host keeps (MariaDB's `--gtid`). 8.0 with a FILE
+    /// repository leaves the table empty: with GTIDs on, the replica follows by them; with them
+    /// off, it would replay the primary's binlog, so it stops.
+    at: &'static str,
     start: &'static str,
     /// Run after `start`, and again when a restart cut it off.
     read_only: &'static str,
     /// The end of `start`, harmless when it ran already.
     resume: &'static str,
     status: &'static str,
-    following: &'static str,
+    /// Both threads: the IO thread keeps running when the applier stops on an error.
+    following: &'static [&'static str],
     promote: &'static str,
     /// Run after promoting: the MariaDB replica's start script reads it to stay writable.
     after_promote: &'static str,
@@ -95,11 +101,12 @@ const MYSQL: Binlog = Binlog {
     root_pw: "MYSQL_ROOT_PASSWORD",
     dump: "mysqldump",
     position: "--source-data=1",
-    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA;",
+    at: "select Master_log_name, Master_log_pos from mysql.slave_master_info where Channel_name='' limit 1",
+    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA;",
     read_only: "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;",
     resume: "START REPLICA;",
     status: "SHOW REPLICA STATUS",
-    following: "Replica_IO_Running: Yes",
+    following: &["Replica_IO_Running: Yes", "Replica_SQL_Running: Yes"],
     promote: "STOP REPLICA; RESET REPLICA ALL; SET PERSIST super_read_only = OFF; SET PERSIST read_only = OFF;",
     after_promote: "",
 };
@@ -108,14 +115,18 @@ const MARIADB: Binlog = Binlog {
     client: "mariadb",
     root_pw: "MARIADB_ROOT_PASSWORD",
     dump: "mariadb-dump",
-    position: "--master-data=1",
+    // The file and position would be dropped with the host. MariaDB's GTIDs are always on.
+    position: "--master-data=1 --gtid",
+    at: "",
     start: "CHANGE MASTER TO MASTER_HOST='$PRIMARY_HOST', MASTER_PORT=3306, MASTER_USER='root', MASTER_PASSWORD='$pw'; START SLAVE;",
     // Its start script passes --read-only.
     read_only: "",
     resume: "START SLAVE;",
     status: "SHOW SLAVE STATUS",
-    following: "Slave_IO_Running: Yes",
-    promote: "STOP SLAVE; RESET SLAVE ALL; SET GLOBAL read_only = OFF;",
+    following: &["Slave_IO_Running: Yes", "Slave_SQL_Running: Yes"],
+    // RESET SLAVE leaves the position in mysql.gtid_slave_pos, and a restored backup of this
+    // primary would hand it to its own replicas: they'd rewind to it on their next start.
+    promote: "STOP SLAVE; RESET SLAVE ALL; SET GLOBAL gtid_slave_pos = ''; SET GLOBAL read_only = OFF;",
     after_promote: " && touch /var/lib/mysql/.tugport-primary",
 };
 
@@ -137,9 +148,24 @@ impl Binlog {
         self.root(self.client, args)
     }
 
-    /// Points the replica at its primary and starts following.
+    /// Points a fresh copy at the primary, from where the dump said, and starts following.
     fn start_script(&self) -> String {
-        format!("{SQL_PW}\n{}", self.sql(&format!("-e \"{START_MODE} {} {}\"", self.start, self.read_only)))
+        let mut s = format!("{SQL_PW}\n");
+        if !self.at.is_empty() {
+            s += &format!(
+                r#"at=$({}) || exit 1
+set -- $at
+at=
+if [ -n "$2" ]; then at="SOURCE_LOG_FILE='$1', SOURCE_LOG_POS=$2,"
+elif [ "$({})" = ON ]; then at="SOURCE_AUTO_POSITION=1,"
+else echo 'the copy holds no binlog position to follow from' >&2; exit 1
+fi
+"#,
+                self.sql(&format!("-N -e \"{}\"", self.at)),
+                self.sql("-N -e 'select @@gtid_mode'")
+            );
+        }
+        s + &self.sql(&format!("-e \"{START_MODE} {} {}\"", self.start, self.read_only))
     }
 }
 
@@ -155,15 +181,25 @@ async fn run(app: &App, r: &Replica, script: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Run a command until it prints `want` (replication catching up, a node electing itself).
-async fn until(app: &App, r: &Replica, script: &str, want: &str, timeout: Duration) -> Result<()> {
+/// Run a command until it prints all of `want` (replication catching up, a node electing itself),
+/// twice in a row: a MySQL applier that fails on its first event reads as running for a moment.
+/// A binlog replica's thread that stopped on an error fails it at once ([`stopped_on`]): the copy
+/// is not followed, so only a new one helps.
+async fn until(app: &App, r: &Replica, script: &str, want: &[&str], timeout: Duration) -> Result<()> {
     let started = std::time::Instant::now();
+    let mut held = false;
     loop {
-        if runtime::exec(app, r, script).await.is_ok_and(|(code, out)| code == 0 && out.contains(want)) {
+        let out = runtime::exec(app, r, script).await.ok().filter(|(code, _)| *code == 0).map(|(_, out)| out);
+        if let Some((_, e)) = out.as_deref().and_then(stopped_on) {
+            bail!("{} could not follow its primary ({e}); remove it and add it again", r.name);
+        }
+        let now = out.is_some_and(|out| want.iter().all(|w| out.contains(w)));
+        if now && held {
             return Ok(());
         }
+        held = now;
         if started.elapsed() > timeout {
-            bail!("{} did not report {want} within {}s", r.name, timeout.as_secs());
+            bail!("{} did not report {} within {}s", r.name, want.join(", "), timeout.as_secs());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -245,7 +281,7 @@ async fn prepare_primary(app: &AppState, p: &Service, eng: Engine) -> Result<()>
             store::save_spec(app, &s.id, &s.spec)?;
             redeploy(app, &s, "replication").await?;
             let c = runtime::running_replica(app, &s).await?;
-            until(app, &c, &mongo_shell("db.hello().isWritablePrimary"), "true", Duration::from_secs(120)).await.context("starting the replica set (the primary's log says why)")?;
+            until(app, &c, &mongo_shell("db.hello().isWritablePrimary"), &["true"], Duration::from_secs(120)).await.context("starting the replica set (the primary's log says why)")?;
         }
     }
     Ok(())
@@ -457,7 +493,8 @@ async fn follow(app: AppState, primary_id: String, replica_id: String, deploy_id
 /// keeps the load out of the binary log (replayed on a replica, its `mysql` tables stop the
 /// applier), and a volume rewinds the data and the log under replicas that hold more, so they
 /// would go on from the old data. MariaDB's dump is binlogged, and its replicas (following by
-/// position, as `attach` sets them up) apply it and keep following: checked on 10.11 and 11.8.
+/// GTID, as `attach` sets them up) apply it and keep following, a restart too: checked on 10.11
+/// and 11.
 /// After a volume restore they stop (seen on 11), as Postgres and Mongo replicas may, so those end
 /// failed, to be added again; Redis replicas copy it in full themselves. `volume` is the volume or
 /// folder a volume restore replaced. Run under the restore's guard, so a graceful restart waits
@@ -580,7 +617,7 @@ async fn copy_again(app: &AppState, primary: &Service, r: &Service) -> Result<()
                     None => tokio::time::sleep(Duration::from_secs(5)).await,
                 }
             };
-            until(app, &c, &ping, "is alive", Duration::from_secs(300)).await?;
+            until(app, &c, &ping, &["is alive"], Duration::from_secs(300)).await?;
             up.push(c);
         }
         let dst = up.pop().ok_or_else(|| anyhow!("no replica"))?;
@@ -645,8 +682,8 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
     let dst = runtime::running_replica(app, replica).await?;
     let wait = Duration::from_secs(300);
     match eng {
-        Engine::Postgres => until(app, &dst, r#"psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'select pg_is_in_recovery()'"#, "t", wait).await,
-        Engine::Redis => until(app, &dst, r#"redis-cli -a "$REDIS_PASSWORD" --no-auth-warning info replication"#, "master_link_status:up", wait).await,
+        Engine::Postgres => until(app, &dst, r#"psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'select pg_is_in_recovery()'"#, &["t"], wait).await,
+        Engine::Redis => until(app, &dst, r#"redis-cli -a "$REDIS_PASSWORD" --no-auth-warning info replication"#, &["master_link_status:up"], wait).await,
         Engine::Mysql | Engine::Mariadb => {
             let b = Binlog::of(eng);
             // Pointed at the primary already (a restart cut the start script or the wait short):
@@ -680,7 +717,7 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
                 bail!("the replica was deleted");
             }
             let state = format!("rs.status().members.filter(m => m.name == \"{}:27017\").map(m => m.stateStr).join()", replica.name);
-            until(app, &src, &mongo_shell(&state), "SECONDARY", Duration::from_secs(3600)).await
+            until(app, &src, &mongo_shell(&state), &["SECONDARY"], Duration::from_secs(3600)).await
         }
     }
 }
@@ -782,7 +819,7 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
             Engine::Redis => r#"redis-cli -a "$REDIS_PASSWORD" --no-auth-warning replicaof no one && touch /data/.tugport-primary"#.into(),
             Engine::Mysql | Engine::Mariadb => {
                 let b = Binlog::of(eng);
-                format!("{}{}", b.sql(&format!("-e '{}'", b.promote)), b.after_promote)
+                format!("{}{}", b.sql(&format!("-e \"{}\"", b.promote)), b.after_promote)
             }
             Engine::Mongo => mongo_shell(&format!(
                 "cfg = rs.conf(); cfg.members = cfg.members.filter(m => m.host == \"{}:27017\"); cfg.members[0].priority = 1; cfg.members[0].votes = 1; rs.reconfig(cfg, {{force: true}}).ok",
@@ -907,20 +944,27 @@ async fn recheck(app: &AppState) -> Result<()> {
 /// stopped and why when either stopped on an error, otherwise nothing yet (the IO thread reads
 /// `Connecting` while the primary restarts; a `STOP REPLICA` leaves no error).
 fn replicating(status: &str) -> Option<Result<(), String>> {
-    let field = |name: &str| {
-        status.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            (k.trim().trim_start_matches("Replica_").trim_start_matches("Slave_") == name).then(|| v.trim())
-        })
-    };
-    let failed = |which: &str| field(&format!("{which}_Running")).filter(|r| *r == "No").and(field(&format!("Last_{which}_Error"))).filter(|e| !e.is_empty());
-    if let Some(e) = failed("SQL") {
-        return Some(Err(format!("it could not apply a change ({e}); remove it and add it again")));
+    match stopped_on(status) {
+        Some(("SQL", e)) => Some(Err(format!("it could not apply a change ({e}); remove it and add it again"))),
+        Some((_, e)) => Some(Err(format!("it gave up on its primary ({e}); restart it once what stopped it is fixed"))),
+        None => (field(status, "IO_Running") == Some("Yes") && field(status, "SQL_Running") == Some("Yes")).then_some(Ok(())),
     }
-    if let Some(e) = failed("IO") {
-        return Some(Err(format!("it gave up on its primary ({e}); restart it once the primary is back")));
-    }
-    (field("IO_Running") == Some("Yes") && field("SQL_Running") == Some("Yes")).then_some(Ok(()))
+}
+
+/// The replica thread (`SQL`, then `IO`) that stopped on an error, and the error.
+fn stopped_on(status: &str) -> Option<(&'static str, &str)> {
+    ["SQL", "IO"].into_iter().find_map(|t| {
+        let e = field(status, &format!("Last_{t}_Error")).filter(|e| !e.is_empty())?;
+        (field(status, &format!("{t}_Running")) == Some("No")).then_some((t, e))
+    })
+}
+
+/// A `SHOW REPLICA STATUS` (or `SLAVE`) field, without the `Replica_`/`Slave_` prefix.
+fn field<'a>(status: &'a str, name: &str) -> Option<&'a str> {
+    status.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim().trim_start_matches("Replica_").trim_start_matches("Slave_") == name).then(|| v.trim())
+    })
 }
 
 fn state_key(replica_id: &str) -> String {
@@ -996,13 +1040,16 @@ mod tests {
         assert_eq!(replicating(&my("Connecting", "Yes", "", "")), None, "a primary restarting is no failure");
         assert_eq!(replicating(&my("Yes", "No", "", applier)), Some(Err(format!("it could not apply a change ({applier}); remove it and add it again"))));
         let gone = "Error connecting to source 'root@db:3306'. This was attempt 10/10, with a delay of 60 seconds between attempts. Message: Unknown MySQL server host 'db' (-2)";
-        assert_eq!(replicating(&my("No", "Yes", gone, "")), Some(Err(format!("it gave up on its primary ({gone}); restart it once the primary is back"))));
+        assert_eq!(replicating(&my("No", "Yes", gone, "")), Some(Err(format!("it gave up on its primary ({gone}); restart it once what stopped it is fixed"))));
         assert_eq!(replicating(&my("No", "No", "", "")), None, "stopped on purpose");
         assert_eq!(replicating(&my("Yes", "Yes", "", "an error it got past")), Some(Ok(())));
         let maria = "*************************** 1. row ***************************\n              Slave_IO_Running: Yes\n             Slave_SQL_Running: No\n                 Last_IO_Error: \n                Last_SQL_Error: Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062\n       Slave_SQL_Running_State: \n";
         assert_eq!(replicating(maria), Some(Err("it could not apply a change (Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062); remove it and add it again".into())));
         assert_eq!(replicating(&maria.replace("Running: No", "Running: Yes")), Some(Ok(())));
         assert_eq!(replicating(""), None, "not pointed at a primary (a re-seed's reset)");
+        // What `until` fails an attach on.
+        assert_eq!(stopped_on(&my("No", "Yes", gone, "")), Some(("IO", gone)));
+        assert_eq!(stopped_on(&my("Yes", "Yes", "", "an error it got past")), None);
     }
 
     #[test]
@@ -1243,7 +1290,26 @@ mod tests {
         let (my, maria) = (Binlog::of(Engine::Mysql), Binlog::of(Engine::Mariadb));
         assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -N -e 'select @@log_bin'"#);
         assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"mariadb -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} -E -e 'SHOW SLAVE STATUS'"#);
-        assert_eq!(maria.root(maria.dump, maria.position), r#"mariadb-dump -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} --master-data=1"#);
+        assert_eq!(maria.root(maria.dump, maria.position), r#"mariadb-dump -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} --master-data=1 --gtid"#);
+        assert_eq!(
+            my.start_script(),
+            format!("{SQL_PW}\n") + r#"at=$(mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -N -e "select Master_log_name, Master_log_pos from mysql.slave_master_info where Channel_name='' limit 1") || exit 1
+set -- $at
+at=
+if [ -n "$2" ]; then at="SOURCE_LOG_FILE='$1', SOURCE_LOG_POS=$2,"
+elif [ "$(mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -N -e 'select @@gtid_mode')" = ON ]; then at="SOURCE_AUTO_POSITION=1,"
+else echo 'the copy holds no binlog position to follow from' >&2; exit 1
+fi
+mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e "SET SESSION sql_mode=''; CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;""#
+        );
+        assert_eq!(
+            maria.start_script(),
+            format!("{SQL_PW}\n") + r#"mariadb -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} -e "SET SESSION sql_mode=''; CHANGE MASTER TO MASTER_HOST='$PRIMARY_HOST', MASTER_PORT=3306, MASTER_USER='root', MASTER_PASSWORD='$pw'; START SLAVE; ""#
+        );
+        assert_eq!(
+            maria.sql(&format!("-e \"{}\"", maria.promote)),
+            r#"mariadb -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} -e "STOP SLAVE; RESET SLAVE ALL; SET GLOBAL gtid_slave_pos = ''; SET GLOBAL read_only = OFF;""#
+        );
         // A re-seed's reset, as run live on mysql:9.7.4 before `attach` copied it again.
         assert_eq!(
             MYSQL.sql(&format!("-e '{RESEED_RESET}'")),

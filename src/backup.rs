@@ -854,7 +854,12 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
 /// deploy's new version, started but still in its health checks, is stopped too (it would write to
 /// the data) and stays down, so that deploy fails; deploy again once this is done.
 pub(crate) async fn while_stopped<T>(app: &App, sid: &str, log: &(dyn Fn(&str) + Sync), work: impl Future<Output = Result<T>>) -> Result<T> {
-    let _turn = crate::sleep::wait_for_turn(sid, log).await;
+    let turn = crate::sleep::wait_for_turn(sid, log).await;
+    while_stopped_in_turn(app, sid, turn, log, work).await
+}
+
+/// [`while_stopped`] for a caller that took the service's turn already.
+pub(crate) async fn while_stopped_in_turn<T>(app: &App, sid: &str, _turn: crate::sleep::Held, log: &(dyn Fn(&str) + Sync), work: impl Future<Output = Result<T>>) -> Result<T> {
     // Crash-looping ones too: Docker brings them back until they are stopped.
     let users: Vec<runtime::Replica> = runtime::replicas(app, sid).await?.into_iter().filter(crate::sleep::up).collect();
     let (live, running) = (runtime::live_deploy(app, sid), app.deployer.running());

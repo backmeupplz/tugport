@@ -369,7 +369,10 @@ fn copying(app: &App) -> Result<Vec<(String, String, String)>> {
 
 /// Follow again the replicas a restart (a reload's exec, say) caught copying. One whose first
 /// deploy the restart cut off ends failed, to be deleted and added again. One it caught copying
-/// a restored primary again is copied again (it may still follow the old data).
+/// a restored primary again is copied again (it may still follow the old data). ponytail: after a
+/// crash in a volume restore, a Mongo primary may run again before its replica is emptied here and
+/// take back from it what the restore removed; a graceful restart waits for the restore instead.
+/// Holding the primary down on startup until its replicas are emptied would close that.
 pub fn resume(app: &AppState) -> Result<()> {
     for (p, r, d) in copying(app)? {
         tokio::spawn(follow(app.clone(), p, r, d));
@@ -588,7 +591,9 @@ pub async fn empty_stale(app: &AppState, primary: &Service, volume: Option<&str>
     let mut emptied = vec![];
     for r in std::mem::take(&mut out.claimed) {
         log(&format!("Emptying {}, to copy the restored data to it…", r.name));
-        match empty(app, &r, log).await {
+        // The primary stays down meanwhile: one busy for long (a deploy holds its turn through
+        // its health checks) is stopped and fails instead.
+        match empty(app, &r, log, volume.map(|_| TURN_WAIT)).await {
             Ok(()) => emptied.push(r),
             Err(e) => {
                 // It holds what the restore removed.
@@ -607,9 +612,17 @@ pub async fn empty_stale(app: &AppState, primary: &Service, volume: Option<&str>
 /// copies them again on startup. Returns what became of them, for the restore's result.
 pub async fn reseed(app: &AppState, primary: &Service, stale: Stale, log: &(dyn Fn(&str) + Sync)) -> String {
     let (mut done, mut left) = (vec![], stale.left);
+    // Down before the restore (stopped, say), it was not started again: nothing to copy from.
+    let down = matches!(runtime::current(app, primary).await.map(|all| all.iter().any(crate::sleep::up)), Ok(false));
     for r in stale.claimed {
-        log(&format!("Copying the restored data to {}…", r.name));
-        let result = follow_again(app, primary, &r).await;
+        let result = if down {
+            // Emptied, it holds nothing to lose, but a Postgres one would keep trying to copy.
+            let note = if hold_down(app, &r).await { "it stays stopped" } else { "stopping it failed too" };
+            Err(anyhow!("{} is not running; {note}", primary.name))
+        } else {
+            log(&format!("Copying the restored data to {}…", r.name));
+            follow_again(app, primary, &r).await
+        };
         match &result {
             Ok(()) => done.push(r.name.clone()),
             Err(e) => left.push(format!("{} ({e:#})", r.name)),
@@ -645,17 +658,20 @@ fn holds_data(s: &Service, v: &str) -> bool {
 /// Copy the primary afresh into a replica claimed `reseeding`, and follow it from there. Safe to
 /// repeat, for a re-seed a restart cut off.
 async fn copy_again(app: &AppState, primary: &Service, r: &Service) -> Result<()> {
-    if let Err(e) = empty(app, r, &|_| {}).await {
+    if let Err(e) = empty(app, r, &|_| {}, None).await {
         // It holds what the restore removed, or half of it.
         bail!("{e:#}; {}", if hold_down(app, r).await { "it stays stopped" } else { "stopping it failed too" });
     }
     follow_again(app, primary, r).await
 }
 
+/// How long a volume restore, its primary down, waits for each replica's turn to empty it.
+const TURN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 /// Empty a replica's data volume while it is stopped. Started again, a Postgres replica copies the
 /// primary itself and a Mongo one waits to be synced, and a MySQL or MariaDB one starts a new,
-/// empty server for `attach` to load.
-async fn empty(app: &AppState, r: &Service, log: &(dyn Fn(&str) + Sync)) -> Result<()> {
+/// empty server for `attach` to load. With `wait`, it fails if it doesn't get its turn by then.
+async fn empty(app: &AppState, r: &Service, log: &(dyn Fn(&str) + Sync), wait: Option<Duration>) -> Result<()> {
     // Only the volume `replica_spec` gave it: a mount added since may name the primary's volume
     // or, starting with `/`, a folder of the server.
     let name = format!("tp-{}-{}-data", r.project, r.name);
@@ -665,13 +681,34 @@ async fn empty(app: &AppState, r: &Service, log: &(dyn Fn(&str) + Sync)) -> Resu
     // On its server already.
     let image = runtime::live_image(app, &r.id).ok_or_else(|| anyhow!("it has never been deployed"))?;
     let node = own_server(app, r).ok_or_else(|| anyhow!("its server is offline"))?;
-    crate::backup::while_stopped(app, &r.id, log, async {
+    let turn = turn_within(app, r, wait, log).await?;
+    crate::backup::while_stopped_in_turn(app, &r.id, turn, log, async {
         let mut c = crate::nodes::docker_cli(app, &node)?;
         c.args(["run", "--rm", "-u", "0", "--network", "none", "-v", &format!("{name}:/v"), "--entrypoint", "find", &image, "/v", "-mindepth", "1", "-delete"]);
         crate::proc::output(c).await.context("emptying its volume")
     })
     .await?;
     Ok(())
+}
+
+/// A replica's turn, within `wait` if given. One that doesn't come by then is held down by the
+/// caller, and again once the operation holding it (a deploy that would go live on its old data,
+/// say) is done.
+async fn turn_within(app: &AppState, r: &Service, wait: Option<Duration>, log: &(dyn Fn(&str) + Sync)) -> Result<crate::sleep::Held> {
+    let Some(d) = wait else { return Ok(crate::sleep::wait_for_turn(&r.id, log).await) };
+    if let Ok(turn) = tokio::time::timeout(d, crate::sleep::wait_for_turn(&r.id, log)).await {
+        return Ok(turn);
+    }
+    let (app, r) = (app.clone(), r.clone());
+    tokio::spawn(async move {
+        let _turn = crate::sleep::turn(&r.id).lock_owned().await;
+        // Not one deleted, promoted or being promoted meanwhile.
+        let promoting = app.db.get_state(&state_key(&r.id)).ok().flatten().is_some_and(|v| v.starts_with("promoting"));
+        if !promoting && store::service(&app, &r.id).ok().flatten().is_some_and(|s| s.spec.database.is_some_and(|d| d.primary.is_some())) {
+            hold_down(&app, &r).await;
+        }
+    });
+    bail!("another operation on it (a deploy, say) kept it busy")
 }
 
 /// A replica's own server while it answers: an offline one lists no containers to stop.
@@ -701,11 +738,20 @@ async fn hold_down(app: &App, r: &Service) -> bool {
 }
 
 /// A running container of `s`. A volume restore, a restart of Tugport or a reboot may have only
-/// just started it (or not yet); one still down after 5 minutes fails.
+/// just started it (or not yet); one still down after 5 minutes fails, and one down and stopped (or
+/// asleep) at once: nothing starts it meanwhile. One still up is used though it is stopped: an API
+/// stop marks it at once but waits for the turn a re-seed holds.
 async fn running(app: &App, s: &Service) -> Result<Replica> {
     let started = std::time::Instant::now();
     loop {
-        let all = runtime::current(app, s).await?;
+        let all = runtime::current(app, s).await;
+        if let Some(c) = all.as_ref().ok().and_then(|all| all.iter().find(|c| c.state == "running")) {
+            return Ok(c.clone());
+        }
+        if crate::nodes::stopped(app, &s.id) {
+            bail!("{} is stopped", s.name);
+        }
+        let all = all?;
         match all.iter().find(|c| c.state == "running") {
             Some(c) => return Ok(c.clone()),
             // None at all (never deployed, say): nothing to wait for.
@@ -1301,6 +1347,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_volume_restore_waits_briefly_for_a_replica_or_a_stopped_primary() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let rows = [("db", "db", r#"{"database": {"engine": "mongo"}}"#), ("r", "db-replica-1", r#"{"database": {"engine": "mongo", "primary": "db"}}"#)];
+        for (id, name, spec) in rows {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
+        }
+        // A deploy holds the replica's turn through its health checks.
+        let deploy = crate::sleep::turn("r").lock_owned().await;
+        let r = store::service(&app, "r").unwrap().unwrap();
+        let started = std::time::Instant::now();
+        let e = turn_within(&app, &r, Some(TURN_WAIT), &|_| {}).await.unwrap_err();
+        assert!(e.to_string().contains("kept it busy"), "{e:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // That deploy goes live, which clears the stop: it is held down again once it is done.
+        app.db.del_state("stopped:r").unwrap();
+        tokio::task::yield_now().await;
+        assert!(app.db.get_state("stopped:r").unwrap().is_none(), "not while the deploy runs");
+        drop(deploy);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(app.db.get_state("stopped:r").unwrap().is_some());
+        // A primary stopped before the restore stays down: nothing to wait 5 minutes for. (With
+        // Docker, `reseed` sees no container up and holds the replica down; here it can't list.)
+        let db = store::service(&app, "db").unwrap().unwrap();
+        app.db.set_state("stopped:db", "1").unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(5), reseed(&app, &db, Stale { claimed: vec![r.clone()], left: vec![] }, &|_| {})).await.unwrap();
+        assert!(out.contains("db-replica-1 (db is stopped)"), "{out}");
+        assert!(state(&app, "r").starts_with("failed: db is stopped"), "{}", state(&app, "r"));
+        let e = tokio::time::timeout(Duration::from_secs(5), running(&app, &db)).await.unwrap().unwrap_err();
+        assert_eq!(e.to_string(), "db is stopped");
+    }
+
+    #[tokio::test]
     async fn a_deleted_replica_leaves_no_variables_behind() {
         let app = crate::app::App::test();
         app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
@@ -1495,9 +1574,9 @@ mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWOR
         // Only its own volume is emptied, never another one a mount added since names.
         let mut g = svc("g");
         g.spec.mounts = serde_json::from_str(r#"[{"type": "volume", "name": "/", "target": "/var/lib/postgresql"}, {"type": "volume", "name": "tp-shop-pg-data", "target": "/x"}]"#).unwrap();
-        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}).await.unwrap_err()), "it has no data volume");
+        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}, None).await.unwrap_err()), "it has no data volume");
         g.spec.mounts = serde_json::from_str(r#"[{"type": "volume", "name": "tp-shop-pg-replica-1-data", "target": "/var/lib/postgresql"}]"#).unwrap();
-        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}).await.unwrap_err()), "it has never been deployed");
+        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}, None).await.unwrap_err()), "it has never been deployed");
         // One a first copy holds is left to it, but a Mongo or Postgres one is stopped: the
         // restored primary would take back from it, or it would go on from, what the restore removed.
         for (p, r, lost) in [("mg", "n", "the primary may take back from it"), ("pg", "g", "it may go on from")] {

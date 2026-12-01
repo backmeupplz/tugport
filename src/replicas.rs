@@ -34,7 +34,7 @@ const MONGO_INITIATE: &str = "/data/db/.tugport-initiate";
 /// replicas rather than start an empty one. Replicas keep the plain script; they must wait to
 /// be added to the primary's set.
 fn mongo_primary(name: &str) -> String {
-    let init = mongo_shell(&format!("rs.initiate({{_id: \"rs0\", members: [{{_id: 0, host: \"{name}:27017\"}}]}}).ok"));
+    let init = mongo_shell(&mongo_initiate(name));
     format!(
         r#"if [ -e {MONGO_INITIATE} ]; then (while :; do
   s=$(mongosh --quiet --eval 'h = db.hello(); h.setName ? "set" : h.isreplicaset ? "new" : "wait"' 2>/dev/null)
@@ -203,6 +203,11 @@ async fn until(app: &App, r: &Replica, script: &str, want: &[&str], timeout: Dur
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Starts a one-member set of the primary `name`.
+fn mongo_initiate(name: &str) -> String {
+    format!("rs.initiate({{_id: \"rs0\", members: [{{_id: 0, host: \"{name}:27017\"}}]}}).ok")
 }
 
 /// mongosh as root: a primary has the image's init variables, a replica its renamed copies.
@@ -489,63 +494,57 @@ async fn follow(app: AppState, primary_id: String, replica_id: String, deploy_id
     settle(&app, &replica_id, result, None).await;
 }
 
-/// Copy a MySQL primary to its replicas again once a backup was restored into it in place. A dump
-/// keeps the load out of the binary log (replayed on a replica, its `mysql` tables stop the
-/// applier), and a volume rewinds the data and the log under replicas that hold more, so they
-/// would go on from the old data. MariaDB's dump is binlogged, and its replicas (following by
-/// GTID, as `attach` sets them up) apply it and keep following, a restart too: checked on 10.11
-/// and 11.
-/// After a volume restore they stop (seen on 11), as Postgres and Mongo replicas may, so those end
-/// failed, to be added again; Redis replicas copy it in full themselves. `volume` is the volume or
-/// folder a volume restore replaced. Run under the restore's guard, so a graceful restart waits
-/// for it; one that cuts it off copies them again on startup. Returns what became of them, for the
-/// restore's result.
-pub async fn reseed(app: &AppState, primary: &Service, volume: Option<&str>, log: &(dyn Fn(&str) + Sync)) -> Result<String> {
+/// Replicas a restore into their primary claimed to copy it again, and those it left, with why.
+#[derive(Default)]
+pub struct Stale {
+    claimed: Vec<Service>,
+    left: Vec<String>,
+}
+
+/// Claim the replicas a restore into `primary` leaves behind, and empty them, so they copy it
+/// afresh ([`reseed`] then points them at it). A volume restore (`volume`: the volume or folder it
+/// replaced) rewinds the data and its log under replicas that hold more: MySQL and MariaDB
+/// replicas stop, a Postgres replica waits for the primary to write past where it is and then goes
+/// on from there, and a Mongo primary takes back from its replicas what the restore removed, so a
+/// volume restore runs this before the primary starts again. A MySQL dump keeps the load out of the
+/// binary log (replayed on a replica, its `mysql` tables stop the applier); the other engines'
+/// replicas apply a dump themselves, and Redis replicas copy a restored volume in full themselves.
+/// Emptied rather than loaded over, or a table or database the restore removed would stay on them.
+/// All are claimed before the first is emptied, so a restart before a replica's turn still copies
+/// it ([`resume`]).
+pub async fn empty_stale(app: &AppState, primary: &Service, volume: Option<&str>, log: &(dyn Fn(&str) + Sync)) -> Result<Stale> {
     let eng = database(primary)?.engine;
-    if volume.is_some_and(|v| !holds_data(primary, v)) {
-        return Ok(String::new());
+    let copies = match volume {
+        None => eng == Engine::Mysql,
+        Some(v) => eng != Engine::Redis && holds_data(primary, v),
+    };
+    let mut out = Stale::default();
+    if !copies {
+        return Ok(out);
     }
-    if eng != Engine::Mysql {
-        let stale: Vec<Service> = if volume.is_some() && eng != Engine::Redis { of(app, &primary.id)? } else { vec![] };
-        if stale.is_empty() {
-            return Ok(String::new());
-        }
-        let mut names = vec![];
-        for r in &stale {
-            // One a copy or a promotion holds is left to it, and only named.
-            match claim(app, &r.id, "failed: its primary was restored from a volume backup it may not hold; remove it and add it again")? {
-                Err(why) => names.push(format!("{} (it {why})", r.name)),
-                Ok(_) => names.push(r.name.clone()),
-            }
-        }
-        publish_urls(app, primary)?;
-        return Ok(format!(" These replicas may not hold the restored data, so remove them and add them again: {}.", names.join(", ")));
-    }
-    let (mut claimed, mut done, mut left) = (vec![], vec![], vec![]);
-    // Those claimed, to fail if this does before the copies: they follow the data the restore
+    // Those claimed, to fail if this does before the copies: they hold the data the restore
     // replaced.
-    let mut taken = vec![];
+    let (mut taken, mut skipped) = (vec![], vec![]);
     let claimed_all = (|| {
-        // All of them before the first copy, so a restart before a replica's turn still copies it.
         for r in of(app, &primary.id)? {
             // A first copy runs meanwhile (a second load would run alongside it), or a promotion.
             if let Err(why) = claim(app, &r.id, "reseeding")? {
-                left.push(format!("{} (it {why})", r.name));
+                skipped.push((r, why));
                 continue;
             }
             taken.push(r.id.clone());
-            // One promoted (or deleted) since the list was read is left alone: the load would
-            // overwrite its own data.
+            // One promoted (or deleted) since the list was read is left alone: it holds its own
+            // data now.
             match store::service(app, &r.id)?.filter(|r| r.spec.database.as_ref().and_then(|d| d.primary.as_deref()) == Some(primary.id.as_str())) {
-                Some(r) => claimed.push(r),
+                Some(r) => out.claimed.push(r),
                 None => {
                     taken.pop();
                     app.db.del_state(&state_key(&r.id))?;
                 }
             }
         }
-        // Their URLs go until each follows again: a copy makes them writable and half loaded.
-        if !claimed.is_empty() {
+        // Their URLs go until each follows again.
+        if !out.claimed.is_empty() {
             publish_urls(app, primary)?;
         }
         anyhow::Ok(())
@@ -560,11 +559,57 @@ pub async fn reseed(app: &AppState, primary: &Service, volume: Option<&str>, log
             let _ = claim(app, &r.id, &failed);
         }
         let _ = publish_urls(app, primary);
+        // Only a volume restore claims these (see `copies`): left running, they'd feed it or go on.
+        if matches!(eng, Engine::Mongo | Engine::Postgres) {
+            for r in of(app, &primary.id).unwrap_or_default() {
+                hold_down(app, &r).await;
+            }
+        }
         return Err(e);
     }
-    for r in claimed {
+    // A Mongo primary would take back from one left running what the restore removed, and a
+    // Postgres one would go on from it once the primary writes past it; MySQL and MariaDB ones stop.
+    let lost = match eng {
+        Engine::Mongo => "the primary may take back from it",
+        Engine::Postgres => "it may go on from",
+        _ => "",
+    };
+    for (r, why) in skipped {
+        // Not one promoted meanwhile: it is a primary of its own now.
+        // Taken for one when unsure: stopping it by mistake is the safe side.
+        let still = store::service(app, &r.id).map_or(true, |s| s.is_some_and(|s| s.spec.database.is_some_and(|d| d.primary.as_deref() == Some(primary.id.as_str()))));
+        let note = match volume.is_some() && still && !lost.is_empty() {
+            false => String::new(),
+            true if hold_down(app, &r).await => format!("; stopped, since {lost} what the restore removed"),
+            true => format!("; stopping it failed, so {lost} what the restore removed"),
+        };
+        out.left.push(format!("{} (it {why}{note})", r.name));
+    }
+    let mut emptied = vec![];
+    for r in std::mem::take(&mut out.claimed) {
+        log(&format!("Emptying {}, to copy the restored data to it…", r.name));
+        match empty(app, &r, log).await {
+            Ok(()) => emptied.push(r),
+            Err(e) => {
+                // It holds what the restore removed.
+                let e = anyhow!("{e:#}; {}", if hold_down(app, &r).await { "it stays stopped" } else { "stopping it failed too" });
+                out.left.push(format!("{} ({e:#})", r.name));
+                settle(app, &r.id, Err(e), None).await;
+            }
+        }
+    }
+    out.claimed = emptied;
+    Ok(out)
+}
+
+/// Copy a restored primary to the replicas [`empty_stale`] emptied, and follow it. Run under the
+/// restore's guard and the primary's turn, so a graceful restart waits for it; one that cuts it off
+/// copies them again on startup. Returns what became of them, for the restore's result.
+pub async fn reseed(app: &AppState, primary: &Service, stale: Stale, log: &(dyn Fn(&str) + Sync)) -> String {
+    let (mut done, mut left) = (vec![], stale.left);
+    for r in stale.claimed {
         log(&format!("Copying the restored data to {}…", r.name));
-        let result = copy_again(app, primary, &r).await;
+        let result = follow_again(app, primary, &r).await;
         match &result {
             Ok(()) => done.push(r.name.clone()),
             Err(e) => left.push(format!("{} ({e:#})", r.name)),
@@ -578,7 +623,7 @@ pub async fn reseed(app: &AppState, primary: &Service, volume: Option<&str>, log
     if !left.is_empty() {
         out += &format!(" These replicas may not hold the restored data, so remove them and add them again: {}.", left.join("; "));
     }
-    Ok(out)
+    out
 }
 
 /// Whether a database's restored volume or folder `v` may hold its data: any but one it mounts
@@ -597,38 +642,86 @@ fn holds_data(s: &Service, v: &str) -> bool {
     })
 }
 
-/// Copy a MySQL primary into a replica claimed `reseeding`, and follow it from there. A replica
-/// that fails is read-only again: the reset made it writable, and a load cut short leaves it half
-/// written.
+/// Copy the primary afresh into a replica claimed `reseeding`, and follow it from there. Safe to
+/// repeat, for a re-seed a restart cut off.
 async fn copy_again(app: &AppState, primary: &Service, r: &Service) -> Result<()> {
-    let result = async {
-        // A volume restore, a restart of Tugport or a reboot may have only just started them (or
-        // not yet); one still down after 5 minutes fails.
-        let ping = MYSQL.root("mysqladmin", "ping");
-        let mut up = vec![];
-        for s in [primary, r] {
-            let started = std::time::Instant::now();
-            let c = loop {
-                let all = runtime::current(app, s).await?;
-                match all.iter().find(|c| c.state == "running") {
-                    Some(c) => break c.clone(),
-                    // None at all (never deployed, say): nothing to wait for.
-                    None if all.is_empty() || started.elapsed() > Duration::from_secs(300) => bail!("{} is not running", s.name),
-                    None => tokio::time::sleep(Duration::from_secs(5)).await,
-                }
-            };
-            until(app, &c, &ping, &["is alive"], Duration::from_secs(300)).await?;
-            up.push(c);
-        }
-        let dst = up.pop().ok_or_else(|| anyhow!("no replica"))?;
-        // Without ALL, `attach` would find it pointed at the primary and only resume it; read-only
-        // would refuse the load (`attach` turns it on again). GLOBAL, so a restart before then
-        // brings it back read-only.
-        run(app, &dst, &MYSQL.sql(&format!("-e '{RESEED_RESET}'"))).await.context("stopping replication")?;
-        attach(app, primary, r).await
+    if let Err(e) = empty(app, r, &|_| {}).await {
+        // It holds what the restore removed, or half of it.
+        bail!("{e:#}; {}", if hold_down(app, r).await { "it stays stopped" } else { "stopping it failed too" });
     }
-    .await;
+    follow_again(app, primary, r).await
+}
+
+/// Empty a replica's data volume while it is stopped. Started again, a Postgres replica copies the
+/// primary itself and a Mongo one waits to be synced, and a MySQL or MariaDB one starts a new,
+/// empty server for `attach` to load.
+async fn empty(app: &AppState, r: &Service, log: &(dyn Fn(&str) + Sync)) -> Result<()> {
+    // Only the volume `replica_spec` gave it: a mount added since may name the primary's volume
+    // or, starting with `/`, a folder of the server.
+    let name = format!("tp-{}-{}-data", r.project, r.name);
+    if !r.spec.mounts.iter().any(|m| matches!(m, Mount::Volume { name: n, .. } if *n == name)) {
+        bail!("it has no data volume");
+    }
+    // On its server already.
+    let image = runtime::live_image(app, &r.id).ok_or_else(|| anyhow!("it has never been deployed"))?;
+    let node = own_server(app, r).ok_or_else(|| anyhow!("its server is offline"))?;
+    crate::backup::while_stopped(app, &r.id, log, async {
+        let mut c = crate::nodes::docker_cli(app, &node)?;
+        c.args(["run", "--rm", "-u", "0", "--network", "none", "-v", &format!("{name}:/v"), "--entrypoint", "find", &image, "/v", "-mindepth", "1", "-delete"]);
+        crate::proc::output(c).await.context("emptying its volume")
+    })
+    .await?;
+    Ok(())
+}
+
+/// A replica's own server while it answers: an offline one lists no containers to stop.
+fn own_server(app: &App, r: &Service) -> Option<String> {
+    let node = app.db.state::<String>(&format!("pin:{}", r.id)).unwrap_or_else(|| "local".into());
+    (app.node(&node).is_some() && crate::nodes::online(app, &node)).then_some(node)
+}
+
+/// Stop a replica and mark it stopped, as a stop from the API does, so neither a restart of
+/// Tugport nor a reboot starts it again (starting or deploying it does). Whether it is down.
+async fn hold_down(app: &App, r: &Service) -> bool {
+    let stop = async {
+        app.db.set_state(&format!("stopped:{}", r.id), "1")?;
+        own_server(app, r).ok_or_else(|| anyhow!("its server is offline"))?;
+        for c in runtime::replicas(app, &r.id).await?.into_iter().filter(crate::sleep::up) {
+            runtime::stop(app, &c.node, &c.id, 30).await?;
+        }
+        anyhow::Ok(())
+    };
+    match stop.await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("stopping {}/{}: {e:#}", r.project, r.name);
+            false
+        }
+    }
+}
+
+/// A running container of `s`. A volume restore, a restart of Tugport or a reboot may have only
+/// just started it (or not yet); one still down after 5 minutes fails.
+async fn running(app: &App, s: &Service) -> Result<Replica> {
+    let started = std::time::Instant::now();
+    loop {
+        let all = runtime::current(app, s).await?;
+        match all.iter().find(|c| c.state == "running") {
+            Some(c) => return Ok(c.clone()),
+            // None at all (never deployed, say): nothing to wait for.
+            None if all.is_empty() || started.elapsed() > Duration::from_secs(300) => bail!("{} is not running", s.name),
+            None => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
+    }
+}
+
+/// Point an emptied replica at its restored primary once both are up.
+async fn follow_again(app: &AppState, primary: &Service, r: &Service) -> Result<()> {
+    let eng = database(primary)?.engine;
+    let result = follow_emptied(app, primary, r, eng).await;
+    // Its read-only setting went with its data (a MariaDB replica's start script sets it).
     if result.is_err()
+        && eng == Engine::Mysql
         && let Ok(c) = runtime::running_replica(app, r).await
     {
         let _ = run(app, &c, &MYSQL.sql(&format!("-e '{}'", MYSQL.read_only))).await;
@@ -636,7 +729,25 @@ async fn copy_again(app: &AppState, primary: &Service, r: &Service) -> Result<()
     result
 }
 
-const RESEED_RESET: &str = "STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;";
+async fn follow_emptied(app: &AppState, primary: &Service, r: &Service, eng: Engine) -> Result<()> {
+    let wait = Duration::from_secs(300);
+    let src = running(app, primary).await?;
+    // A snapshot from before the first replica may not let them in.
+    match eng {
+        Engine::Postgres => until(app, &src, &format!("{PG_ALLOW} >/dev/null && echo allowed"), &["allowed"], wait).await.context("allowing replication connections")?,
+        // Nor hold a replica set, which its replicas, emptied, can't give back.
+        Engine::Mongo => {
+            let init = format!("db.getSiblingDB(\"local\").system.replset.countDocuments() > 0 || {} == 1", mongo_initiate(&primary.name));
+            until(app, &src, &mongo_shell(&init), &["true"], wait).await.context("starting the restored primary's replica set")?;
+            until(app, &src, &mongo_shell("db.hello().isWritablePrimary"), &["true"], wait).await?;
+        }
+        _ => {}
+    }
+    // A new MySQL or MariaDB server initialises first, a Postgres replica copies the primary.
+    let dst = running(app, r).await?;
+    until(app, &dst, &format!("({}) >/dev/null 2>&1 && echo healthy", databases::preset(eng).health), &["healthy"], Duration::from_secs(3600)).await?;
+    attach(app, primary, r).await
+}
 
 /// Record whether a replica follows its primary now, tell when it doesn't, and publish its URL
 /// only while it does. With `was`, only if its state still reads that: a claim since then wins.
@@ -709,8 +820,9 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
         }
         Engine::Mongo => {
             // Added already when a restart cut off the wait for it.
-            let add = format!("rs.conf().members.some(m => m.host == \"{0}:27017\") || rs.add({{host: \"{0}:27017\", priority: 0, votes: 0}}).ok", replica.name);
-            run(app, &src, &mongo_shell(&add)).await.context("adding the replica to the set")?;
+            // Again while another reconfig (another replica's) runs.
+            let add = format!("rs.conf().members.some(m => m.host == \"{0}:27017\") || rs.add({{host: \"{0}:27017\", priority: 0, votes: 0}}).ok == 1", replica.name);
+            until(app, &src, &mongo_shell(&add), &["true"], wait).await.context("adding the replica to the set")?;
             // Deleted meanwhile: its cleanup may have run before the add, so take it out again.
             if store::service(app, &replica.id)?.is_none() {
                 run(app, &src, &mongo_shell(&mongo_remove(&replica.name))).await?;
@@ -899,8 +1011,8 @@ pub async fn watch(app: AppState) {
 const STOPPED: &str = "replication stopped";
 
 async fn recheck(app: &AppState) -> Result<()> {
-    // An in-place MySQL restore re-seeds the replicas one by one, and those waiting their turn may
-    // stop on the restored data: the re-seed settles them.
+    // An in-place restore re-seeds the replicas one by one, and those waiting their turn may stop
+    // on the restored data: the re-seed settles them.
     let restoring = || crate::backup::RESTORES.under_way();
     if restoring() {
         return Ok(());
@@ -1176,7 +1288,7 @@ mod tests {
         app.db.set_state(&state_key("f"), "failed: no; promote it again").unwrap();
         app.db.exec("CREATE TRIGGER full BEFORE INSERT ON state WHEN NEW.key = 'replica:c' BEGIN SELECT RAISE(ABORT, 'disk full'); END", []).unwrap();
         let my = store::service(&app, "my").unwrap().unwrap();
-        let e = reseed(&app, &my, None, &|_| panic!("no copy starts")).await.unwrap_err();
+        let e = empty_stale(&app, &my, None, &|_| panic!("no copy starts")).await.err().unwrap();
         assert!(format!("{e:#}").contains("disk full"), "{e:#}");
         // They follow the data the restore replaced, and nothing will copy them again.
         for r in ["a", "b", "d"] {
@@ -1310,11 +1422,6 @@ mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWOR
             maria.sql(&format!("-e \"{}\"", maria.promote)),
             r#"mariadb -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} -e "STOP SLAVE; RESET SLAVE ALL; SET GLOBAL gtid_slave_pos = ''; SET GLOBAL read_only = OFF;""#
         );
-        // A re-seed's reset, as run live on mysql:9.7.4 before `attach` copied it again.
-        assert_eq!(
-            MYSQL.sql(&format!("-e '{RESEED_RESET}'")),
-            r#"mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'"#
-        );
     }
 
     #[test]
@@ -1332,18 +1439,26 @@ mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWOR
     }
 
     #[tokio::test]
-    async fn only_mysql_replicas_are_copied_again_after_a_restore() {
+    async fn a_restore_empties_the_replicas_that_may_not_hold_it() {
         let app = crate::app::App::test();
         app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let data = |eng: &str, dir: &str| format!(r#"{{"database": {{"engine": "{eng}"}}, "mounts": [{{"type": "volume", "name": "data", "target": "{dir}"}}, {{"type": "volume", "name": "logs", "target": "/var/log/db"}}]}}"#);
+        let replica = |p: &str, eng: &str| format!(r#"{{"database": {{"engine": "{eng}", "primary": "{p}"}}}}"#);
         let rows = [
-            ("my", "my", r#"{"database": {"engine": "mysql"}}"#),
-            ("r", "my-replica-1", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
-            ("q", "my-replica-2", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
-            ("t", "my-replica-3", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
-            ("u", "my-replica-4", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
-            ("v", "my-replica-5", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
-            ("ma", "ma", r#"{"database": {"engine": "mariadb"}, "mounts": [{"type": "volume", "name": "tp-shop-ma-data", "target": "/var/lib/mysql"}, {"type": "volume", "name": "tp-shop-ma-logs", "target": "/var/log/mysql"}]}"#),
-            ("m", "ma-replica-1", r#"{"database": {"engine": "mariadb", "primary": "ma"}}"#),
+            ("my", "my".to_string(), r#"{"database": {"engine": "mysql"}}"#.to_string()),
+            ("r", "my-replica-1".into(), replica("my", "mysql")),
+            ("q", "my-replica-2".into(), replica("my", "mysql")),
+            ("t", "my-replica-3".into(), replica("my", "mysql")),
+            ("u", "my-replica-4".into(), replica("my", "mysql")),
+            ("v", "my-replica-5".into(), replica("my", "mysql")),
+            ("ma", "ma".into(), data("mariadb", "/var/lib/mysql")),
+            ("m", "ma-replica-1".into(), replica("ma", "mariadb")),
+            ("pg", "pg".into(), data("postgres", "/var/lib/postgresql")),
+            ("g", "pg-replica-1".into(), replica("pg", "postgres")),
+            ("mg", "mg".into(), data("mongo", "/data/db")),
+            ("n", "mg-replica-1".into(), replica("mg", "mongo")),
+            ("rd", "rd".into(), data("redis", "/data")),
+            ("d", "rd-replica-1".into(), replica("rd", "redis")),
         ];
         for (id, name, spec) in rows {
             app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
@@ -1351,29 +1466,61 @@ mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWOR
         app.db.set_state(&state_key("q"), "copying").unwrap();
         app.db.set_state(&state_key("t"), "promoting").unwrap();
         app.db.set_state(&state_key("v"), "failed: promoting: no; promote it again").unwrap();
-        let my = store::service(&app, "my").unwrap().unwrap();
-        publish_urls(&app, &my).unwrap();
+        let svc = |id: &str| store::service(&app, id).unwrap().unwrap();
+        publish_urls(&app, &svc("my")).unwrap();
         let vars = |app: &App| store::project_vars(app, "p").unwrap().into_keys().collect::<Vec<_>>();
         assert_eq!(vars(&app), ["MY_READ_URL", "MY_REPLICA_1_URL", "MY_REPLICA_4_URL"], "one still copying is not published");
-        let ma = store::service(&app, "ma").unwrap().unwrap();
-        assert_eq!(reseed(&app, &ma, None, &|_| {}).await.unwrap(), "");
-        assert_eq!(app.db.get_state(&state_key("m")).unwrap(), None, "a MariaDB replica follows the restore itself");
-        assert_eq!(reseed(&app, &ma, Some("tp-shop-ma-logs"), &|_| {}).await.unwrap(), "", "not its data");
-        assert_eq!(reseed(&app, &ma, Some("tp-shop-ma-data"), &|_| {}).await.unwrap(), " These replicas may not hold the restored data, so remove them and add them again: ma-replica-1.", "a volume restore names them");
-        assert!(state(&app, "m").starts_with("failed: its primary was restored"), "{}", state(&app, "m"));
+        // A dump: only MySQL's replicas miss it.
+        for (p, r) in [("ma", "m"), ("pg", "g"), ("mg", "n")] {
+            let stale = empty_stale(&app, &svc(p), None, &|_| {}).await.unwrap();
+            assert_eq!(reseed(&app, &svc(p), stale, &|_| {}).await, "");
+            assert_eq!(app.db.get_state(&state_key(r)).unwrap(), None, "{p}'s replica applies a dump itself");
+        }
+        // A volume: all but Redis, and only the one that holds the data.
+        for p in ["ma", "pg", "mg", "rd"] {
+            let stale = empty_stale(&app, &svc(p), Some("logs"), &|_| {}).await.unwrap();
+            assert!(stale.claimed.is_empty() && stale.left.is_empty(), "{p}: not its data");
+        }
+        let stale = empty_stale(&app, &svc("rd"), Some("data"), &|_| {}).await.unwrap();
+        assert!(stale.claimed.is_empty() && stale.left.is_empty(), "Redis replicas copy it themselves");
+        assert_eq!(app.db.get_state(&state_key("d")).unwrap(), None);
+        for (p, r) in [("ma", "m"), ("pg", "g"), ("mg", "n")] {
+            // No volume here, so emptying it fails and says so.
+            let stale = empty_stale(&app, &svc(p), Some("data"), &|_| {}).await.unwrap();
+            // No server here either, so it says the stop failed; a restart won't start it.
+            assert!(stale.claimed.is_empty() && stale.left == [format!("{} (it has no data volume; stopping it failed too)", svc(r).name)], "{:?}", stale.left);
+            assert!(app.db.get_state(&format!("stopped:{r}")).unwrap().is_some());
+            assert!(state(&app, r).starts_with("failed: it has no data volume"), "{}", state(&app, r));
+        }
+        // Only its own volume is emptied, never another one a mount added since names.
+        let mut g = svc("g");
+        g.spec.mounts = serde_json::from_str(r#"[{"type": "volume", "name": "/", "target": "/var/lib/postgresql"}, {"type": "volume", "name": "tp-shop-pg-data", "target": "/x"}]"#).unwrap();
+        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}).await.unwrap_err()), "it has no data volume");
+        g.spec.mounts = serde_json::from_str(r#"[{"type": "volume", "name": "tp-shop-pg-replica-1-data", "target": "/var/lib/postgresql"}]"#).unwrap();
+        assert_eq!(format!("{:#}", empty(&app, &g, &|_| {}).await.unwrap_err()), "it has never been deployed");
+        // One a first copy holds is left to it, but a Mongo or Postgres one is stopped: the
+        // restored primary would take back from it, or it would go on from, what the restore removed.
+        for (p, r, lost) in [("mg", "n", "the primary may take back from it"), ("pg", "g", "it may go on from")] {
+            app.db.set_state(&state_key(r), "copying").unwrap();
+            app.db.del_state(&format!("stopped:{r}")).unwrap();
+            let stale = empty_stale(&app, &svc(p), Some("data"), &|_| {}).await.unwrap();
+            assert_eq!(stale.left, [format!("{} (it is still taking its first copy of the primary; stopping it failed, so {lost} what the restore removed)", svc(r).name)]);
+            assert!(app.db.get_state(&format!("stopped:{r}")).unwrap().is_some());
+            assert_eq!(state(&app, r), "copying");
+        }
         app.db.set_state(&state_key("m"), "failed: no; promote it again").unwrap();
-        assert!(reseed(&app, &ma, Some("tp-shop-ma-data"), &|_| {}).await.unwrap().contains("ma-replica-1 (it may be promoted already"));
+        let stale = empty_stale(&app, &svc("ma"), Some("data"), &|_| {}).await.unwrap();
+        assert!(stale.claimed.is_empty() && stale.left[0].contains("ma-replica-1 (it may be promoted already"), "{:?}", stale.left);
         assert_eq!(state(&app, "m"), "failed: no; promote it again", "it may hold newer writes");
-        app.db.del_state(&state_key("m")).unwrap();
-        // Every replica is claimed before the first copy starts.
+        // Every replica is claimed, and its URL gone, before the first is emptied.
         let first = std::sync::Mutex::new(None);
-        let out = reseed(&app, &my, None, &|_| {
+        let stale = empty_stale(&app, &svc("my"), None, &|_| {
             first.lock().unwrap().get_or_insert_with(|| [state(&app, "r"), state(&app, "u"), vars(&app).join(",")]);
         })
         .await
         .unwrap();
         assert_eq!(first.into_inner().unwrap(), Some(["reseeding".to_string(), "reseeding".to_string(), String::new()]), "their URLs go before the first copy");
-        // No container here, so the copy fails and says so.
+        let out = reseed(&app, &svc("my"), stale, &|_| {}).await;
         for r in ["r", "u"] {
             assert!(state(&app, r).starts_with("failed"), "{}", state(&app, r));
         }

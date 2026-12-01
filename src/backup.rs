@@ -686,7 +686,10 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
         })
         .await?;
         if !test {
-            let replicas = crate::replicas::reseed(app, &s, None, &|l| log.line(l)).await.unwrap_or_else(|e| format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."));
+            let replicas = match crate::replicas::empty_stale(app, &s, None, &|l| log.line(l)).await {
+                Ok(stale) => crate::replicas::reseed(app, &s, stale, &|l| log.line(l)).await,
+                Err(e) => format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."),
+            };
             return Ok(format!("Restored in place.{replicas}"));
         }
         log.line("Counting what the copy holds…");
@@ -821,15 +824,25 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
         restore.await?;
         return Ok(format!("Restored {what}."));
     };
-    while_stopped(app, sid, &|l| log.line(l), restore).await?;
-    // A database's replicas hold what it wrote after the snapshot, and its binary log no longer
-    // has it: copy it to them again, in its turn, so no deploy or stop cuts the copy off.
-    let replicas = match store::service(app, sid).ok().flatten().filter(|s| s.spec.database.is_some()) {
-        Some(s) => {
+    // A database's replicas hold what it wrote after the snapshot, and its log no longer has it:
+    // they are emptied before it starts again (a Mongo primary would take it back from them), and
+    // copy it again once it runs, in its turn, so no deploy or stop cuts the copy off.
+    let db = store::service(app, sid).ok().flatten().filter(|s| s.spec.database.is_some());
+    let work = async {
+        restore.await?;
+        Ok(match &db {
+            Some(s) => Some(crate::replicas::empty_stale(app, s, Some(&host), &|l| log.line(l)).await),
+            None => None,
+        })
+    };
+    let stale = while_stopped(app, sid, &|l| log.line(l), work).await?;
+    let replicas = match (db, stale) {
+        (Some(s), Some(Ok(stale))) => {
             let _turn = crate::sleep::wait_for_turn(sid, &|l| log.line(l)).await;
-            crate::replicas::reseed(app, &s, Some(&host), &|l| log.line(l)).await.unwrap_or_else(|e| format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."))
+            crate::replicas::reseed(app, &s, stale, &|l| log.line(l)).await
         }
-        None => String::new(),
+        (_, Some(Err(e))) => format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."),
+        _ => String::new(),
     };
     Ok(format!("Restored {what}.{replicas}"))
 }

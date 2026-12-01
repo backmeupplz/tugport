@@ -1,5 +1,6 @@
 //! Automatic Docker cleanup (on by default): leftover containers, images no deploy can
-//! roll back to, dangling layers and build cache over the cap. Never touches volumes.
+//! roll back to, dangling layers and build cache over the cap. Never touches named volumes;
+//! a test restore's copy goes with its anonymous one.
 
 use crate::app::{App, AppState};
 use crate::{runtime, store, util};
@@ -91,7 +92,7 @@ async fn clean_on(app: &App, node: &str, docker: &bollard::Docker, images: &Imag
         // A test restore's copy of a database, running or not, left by a restart: no test restore is under way.
         let left_copy = deploy == runtime::RESTORE_TEST && !crate::backup::test_restore_under_way(app);
         if old && (left_copy || stale && runtime::live_deploy(app, service).as_deref() != Some(deploy.as_str())) {
-            match runtime::remove(app, node, c.id.as_deref().unwrap_or_default(), &runtime::listed_name(c.names.clone())).await {
+            match runtime::remove_with_volumes(app, node, c.id.as_deref().unwrap_or_default(), &runtime::listed_name(c.names.clone()), deploy == runtime::RESTORE_TEST).await {
                 Ok(()) => removed_containers += 1,
                 Err(e) => tracing::warn!("cleanup: {e:#}"),
             }

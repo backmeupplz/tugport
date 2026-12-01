@@ -639,7 +639,7 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
     }
     .await;
     if let Some(name) = scratch_name
-        && let Err(e) = runtime::remove(app, &node, &container, &name).await
+        && let Err(e) = runtime::remove_with_volumes(app, &node, &container, &name, true).await
     {
         tracing::warn!("removing the test restore {name}: {e:#}");
     }
@@ -671,7 +671,7 @@ async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String,
     }
     .await;
     if let Err(e) = started {
-        let _ = runtime::remove(app, &node.id, &id, &name).await;
+        let _ = runtime::remove_with_volumes(app, &node.id, &id, &name, true).await;
         return Err(e);
     }
     Ok((node.id.clone(), id, name))

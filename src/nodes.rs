@@ -912,7 +912,13 @@ async fn restore(app: &AppState, node: &NodeHandle) -> Result<()> {
         let (Some(id), Some(sid)) = (c.id, labels.get(runtime::L_SERVICE)) else { continue };
         let name = runtime::listed_name(c.names);
         let Some(s) = services.get(sid) else {
-            if let Err(e) = runtime::remove(app, &node.id, &id, &name).await {
+            // A test restore's copy: left alone while a test may still be loading into it, and
+            // removed with the anonymous volume that holds its restored data.
+            let copy = labels.get(runtime::L_DEPLOY).is_some_and(|d| d == runtime::RESTORE_TEST);
+            if copy && crate::backup::test_restore_under_way(app) {
+                continue;
+            }
+            if let Err(e) = runtime::remove_with_volumes(app, &node.id, &id, &name, copy).await {
                 tracing::warn!("restoring {}: {e:#}", node.name);
             }
             continue;

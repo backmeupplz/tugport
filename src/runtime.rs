@@ -582,7 +582,11 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
     let labels = labels(s, deploy_id, &node.id).into_iter().chain([(L_REPLICA, replica.to_string())]).map(|(k, v)| (k.to_string(), v)).collect();
     let host_config = HostConfig {
         mounts: Some(mounts),
-        restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
+        // A test restore's copy must not come back with Docker after Tugport died mid-test.
+        restart_policy: Some(RestartPolicy {
+            name: Some(if deploy_id == RESTORE_TEST { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED }),
+            maximum_retry_count: None,
+        }),
         log_config: Some(HostConfigLogConfig {
             typ: Some("json-file".into()),
             config: Some(LOG_LIMITS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
@@ -637,7 +641,7 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
         ..Default::default()
     };
     // A leftover container with the same name (from a crashed deploy) would block creation.
-    let _ = force_remove(&node.docker, &name).await;
+    let _ = force_remove(&node.docker, &name, deploy_id == RESTORE_TEST).await;
     let created = node
         .docker
         .create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..Default::default() }), config)
@@ -707,8 +711,9 @@ pub async fn restart(app: &App, node: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn force_remove(docker: &bollard::Docker, id: &str) -> Result<()> {
-    match slow(docker.clone()).remove_container(id, Some(RemoveContainerOptions { force: true, ..Default::default() })).await {
+/// `volumes`: also the anonymous volumes Docker gave the image's `VOLUME` paths (named ones stay).
+async fn force_remove(docker: &bollard::Docker, id: &str, volumes: bool) -> Result<()> {
+    match slow(docker.clone()).remove_container(id, Some(RemoveContainerOptions { force: true, v: volumes, ..Default::default() })).await {
         // 409: Docker is already removing it.
         Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
         Err(e) => Err(anyhow::Error::from(e).context(format!("removing {id}"))),
@@ -716,7 +721,13 @@ async fn force_remove(docker: &bollard::Docker, id: &str) -> Result<()> {
 }
 
 pub async fn remove(app: &App, node: &str, id: &str, name: &str) -> Result<()> {
-    let removed = force_remove(&app.docker_on(node)?, id).await;
+    remove_with_volumes(app, node, id, name, false).await
+}
+
+/// [`remove`], and with `volumes` the container's anonymous volumes too: a test restore's copy
+/// mounts no named volume, so the restored data sits in the one Docker gave the image's `VOLUME`.
+pub async fn remove_with_volumes(app: &App, node: &str, id: &str, name: &str, volumes: bool) -> Result<()> {
+    let removed = force_remove(&app.docker_on(node)?, id, volumes).await;
     crate::nodes::forget_secrets(app, node, name).await;
     removed
 }

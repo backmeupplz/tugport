@@ -873,16 +873,28 @@ pub async fn http_ok(ip: &str, port: u16, path: &str, strict: bool) -> bool {
 
 /// Run a shell command in a database replica (through Tugport's init, so with its environment,
 /// against its own server: see `databases::local`) and return its exit code and output.
+/// Fails with `NotStarted` in its chain when the command never ran.
 pub async fn exec(app: &App, r: &Replica, script: &str) -> Result<(i64, String)> {
-    let docker = app.docker_on(&r.node)?;
+    let not_started = || NotStarted(format!("running a command in {}", r.name));
+    let docker = app.docker_on(&r.node).with_context(not_started)?;
     let config = bollard::models::ExecConfig { attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(exec_cmd(script)), ..Default::default() };
-    let created = docker.create_exec(&r.id, config).await.with_context(|| format!("running a command in {}", r.name))?;
+    let created = docker.create_exec(&r.id, config).await.with_context(not_started)?;
     let text = match docker.start_exec(&created.id, None).await? {
         bollard::exec::StartExecResults::Attached { output, .. } => text(output).await,
         bollard::exec::StartExecResults::Detached => String::new(),
     };
     let code = docker.inspect_exec(&created.id).await?.exit_code.unwrap_or(-1);
     Ok((code, text))
+}
+
+/// An `exec` that failed before its command started.
+#[derive(Debug)]
+pub struct NotStarted(String);
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Tail of a container's output, for explaining failed deploys.
@@ -912,6 +924,15 @@ pub async fn detect_gpu(app: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_exec_on_a_server_that_is_gone_never_started() {
+        let app = crate::app::App::test();
+        let r = Replica { id: "c".into(), name: "db".into(), node: "gone".into(), ..Default::default() };
+        let e = exec(&app, &r, "true").await.unwrap_err();
+        assert!(e.downcast_ref::<NotStarted>().is_some(), "{e:#}");
+        assert!(format!("{e:#}").starts_with("running a command in db: server gone"), "{e:#}");
+    }
 
     /// A Docker API that fails every stop with `stop_status`; a kill stops the container if `killable`.
     async fn fake_docker(stop_status: u16, killable: bool) -> (bollard::Docker, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {

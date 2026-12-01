@@ -344,20 +344,34 @@ pub fn resume(app: &AppState) -> Result<()> {
 }
 
 /// Re-seeds and promotions a restart cut off: each re-seeding replica with its primary. A
-/// promotion ends failed, to be run again (it may have run its SQL already).
+/// promotion ends failed, to be run again (it may have run its SQL already), or, once it was
+/// saved as a primary, gets its variables pointed at it.
 fn cut_off(app: &App) -> Result<Vec<(Service, Service)>> {
     let mut out = vec![];
-    let rows: Vec<(String, String)> = app.db.rows("SELECT substr(key, 9), value FROM state WHERE key LIKE 'replica:%' AND value IN ('reseeding', 'promoting')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows: Vec<(String, String)> = app.db.rows("SELECT substr(key, 9), value FROM state WHERE key LIKE 'replica:%' AND (value = 'reseeding' OR value LIKE 'promoting%')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     for (id, value) in rows {
         let key = state_key(&id);
-        let Some(primary_id) = store::service(app, &id)?.and_then(|r| r.spec.database.and_then(|d| d.primary)) else {
+        let Some(r) = store::service(app, &id)? else {
             app.db.del_state(&key)?;
             continue;
         };
-        match (value.as_str(), store::service(app, &primary_id)?, store::service(app, &id)?) {
-            ("reseeding", Some(p), Some(r)) => out.push((p, r)),
-            ("reseeding", ..) => app.db.set_state(&key, "failed: the primary was deleted")?,
-            _ => app.db.set_state(&key, "failed: a restart cut its promotion off; promote it again")?,
+        match (value.as_str(), r.spec.database.as_ref().and_then(|d| d.primary.clone())) {
+            ("reseeding", Some(p)) => match store::service(app, &p)? {
+                Some(p) => out.push((p, r)),
+                None => app.db.set_state(&key, "failed: the primary was deleted")?,
+            },
+            (_, Some(_)) => app.db.set_state(&key, "failed: a restart cut its promotion off; promote it again")?,
+            // Promoted: what's left is its variables (a bare `promoting` is from a version that
+            // kept no old primary).
+            (v, None) => match v.strip_prefix("promoting:") {
+                // Left in place on failure, to be tried on the next start.
+                Some(old) => {
+                    if let Err(e) = repoint(app, &r, old) {
+                        tracing::warn!("pointing {}'s variables at the promoted {}: {e:#}", old, r.name);
+                    }
+                }
+                None => app.db.del_state(&key)?,
+            },
         }
     }
     Ok(out)
@@ -471,23 +485,45 @@ pub async fn reseed(app: &AppState, primary: &Service, volume: Option<&str>, log
         return Ok(format!(" These replicas may not hold the restored data, so remove them and add them again: {}.", names.join(", ")));
     }
     let (mut claimed, mut done, mut left) = (vec![], vec![], vec![]);
-    // All of them before the first copy, so a restart before a replica's turn still copies it.
-    for r in of(app, &primary.id)? {
-        // A first copy runs meanwhile (a second load would run alongside it), or a promotion.
-        if let Err(why) = claim(app, &r.id, "reseeding")? {
-            left.push(format!("{} (it {why})", r.name));
-            continue;
+    // Those claimed, to fail if this does before the copies: they follow the data the restore
+    // replaced.
+    let mut taken = vec![];
+    let claimed_all = (|| {
+        // All of them before the first copy, so a restart before a replica's turn still copies it.
+        for r in of(app, &primary.id)? {
+            // A first copy runs meanwhile (a second load would run alongside it), or a promotion.
+            if let Err(why) = claim(app, &r.id, "reseeding")? {
+                left.push(format!("{} (it {why})", r.name));
+                continue;
+            }
+            taken.push(r.id.clone());
+            // One promoted (or deleted) since the list was read is left alone: the load would
+            // overwrite its own data.
+            match store::service(app, &r.id)?.filter(|r| r.spec.database.as_ref().and_then(|d| d.primary.as_deref()) == Some(primary.id.as_str())) {
+                Some(r) => claimed.push(r),
+                None => {
+                    taken.pop();
+                    app.db.del_state(&state_key(&r.id))?;
+                }
+            }
         }
-        // One promoted (or deleted) since the list was read is left alone: the load would
-        // overwrite its own data.
-        match store::service(app, &r.id)?.filter(|r| r.spec.database.as_ref().and_then(|d| d.primary.as_deref()) == Some(primary.id.as_str())) {
-            Some(r) => claimed.push(r),
-            None => app.db.del_state(&state_key(&r.id))?,
+        // Their URLs go until each follows again: a copy makes them writable and half loaded.
+        if !claimed.is_empty() {
+            publish_urls(app, primary)?;
         }
-    }
-    // Their URLs go until each follows again: a copy makes them writable and half loaded.
-    if !claimed.is_empty() {
-        publish_urls(app, primary)?;
+        anyhow::Ok(())
+    })();
+    if let Err(e) = claimed_all {
+        let failed = format!("failed: copying the restored primary again: {e:#}; remove it and add it again");
+        for id in &taken {
+            let _ = app.db.set_state(&state_key(id), &failed);
+        }
+        // So do those it never reached, but one a copy or a promotion holds.
+        for r in of(app, &primary.id).unwrap_or_default() {
+            let _ = claim(app, &r.id, &failed);
+        }
+        let _ = publish_urls(app, primary);
+        return Err(e);
     }
     for r in claimed {
         log(&format!("Copying the restored data to {}…", r.name));
@@ -721,12 +757,19 @@ fn publish_urls(app: &App, primary: &Service) -> Result<()> {
 pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
     let mut db = database(replica)?.clone();
     let eng = db.engine;
-    let primary_id = db.primary.take().ok_or_else(|| anyhow!("{} is not a replica", replica.name))?;
+    let Some(primary_id) = db.primary.take() else {
+        // Saved as a primary by a promotion that did not get to its variables: finish it.
+        if let Some(old) = app.db.state::<String>(&state_key(&replica.id)).as_deref().and_then(|v| v.strip_prefix("promoting:")) {
+            return repoint(app, replica, old);
+        }
+        bail!("{} is not a replica", replica.name);
+    };
     // A copy would land on top of the promoted database and point it back at the old primary, so
     // none starts from here on, and none may run now.
-    let had = match claim(app, &replica.id, "promoting")? {
+    // It keeps the old primary, for a restart that cuts off the end to repoint its variables.
+    let had = match claim(app, &replica.id, &format!("promoting:{primary_id}"))? {
         Ok(had) => had,
-        Err(why) => bail!("{} {why}; promote it once that finishes", replica.name),
+        Err(why) => return Err(Held(format!("{} {why}; promote it once that finishes", replica.name)).into()),
     };
     let mut s = replica.clone();
     s.spec.database = Some(db.clone());
@@ -747,7 +790,11 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
             )),
         };
         ran = true;
-        run(app, &c, &script).await.context("promoting")?;
+        if let Err(e) = run(app, &c, &script).await {
+            // One Docker refused before the command started left it following.
+            ran = e.downcast_ref::<runtime::NotStarted>().is_none();
+            return Err(e.context("promoting"));
+        }
         store::save_spec(app, &s.id, &s.spec)
     }
     .await;
@@ -766,19 +813,39 @@ pub async fn promote(app: &AppState, replica: &Service) -> Result<String> {
         }
         return Err(e);
     }
-    app.db.del_state(&state_key(&s.id))?;
-    // The old primary's URL variable now leads here.
-    let old = store::service(app, &primary_id)?;
+    repoint(app, &s, &primary_id)
+}
+
+/// The end of a promotion, once `s` is saved as a primary: the old primary's URL variable leads
+/// to it, and it lets go of its promoting state last, so a restart before then runs this again.
+/// Returns that variable.
+fn repoint(app: &App, s: &Service, primary_id: &str) -> Result<String> {
+    let db = database(s)?;
+    let eng = db.engine;
+    let old = store::service(app, primary_id)?;
     let var = var_name(old.as_ref().map(|p| p.name.as_str()).unwrap_or(&s.name), "URL");
-    let pw = password(app, &s, eng)?;
+    let pw = password(app, s, eng)?;
     store::set_project_var(app, &s.project_id, &var, Some(&databases::url(eng, &s.name, &db.user, &pw, &db.database)))?;
     if let Some(old) = &old {
         publish_urls(app, old)?;
         // No longer a replica, so nothing would remove its replica variable later.
         store::set_project_var(app, &s.project_id, &var_name(&s.name, "URL"), None)?;
     }
+    app.db.del_state(&state_key(&s.id))?;
     Ok(var)
 }
+
+/// A copy or a promotion holds the replica (the API answers 409).
+#[derive(Debug)]
+pub struct Held(String);
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Held {}
 
 /// Look at the MySQL and MariaDB replicas every few minutes: one whose applier stopped (a change it
 /// could not apply) or whose IO thread gave up on its primary reads as following but serves old
@@ -862,15 +929,11 @@ fn state_key(replica_id: &str) -> String {
 
 /// Why a replica can't be promoted or copied again now (a copy or a promotion holds it, or waits
 /// to resume after a restart), or None.
-pub fn held(app: &App, replica_id: &str) -> Option<&'static str> {
-    holds(&state(app, replica_id))
-}
-
 fn holds(state: &str) -> Option<&'static str> {
     match state {
         "copying" => Some("is still taking its first copy of the primary"),
         "reseeding" => Some("is copying the restored primary again"),
-        "promoting" => Some("is being promoted"),
+        s if s.starts_with("promoting") => Some("is being promoted"),
         _ => None,
     }
 }
@@ -886,7 +949,7 @@ fn claim(app: &App, replica_id: &str, to: &str) -> Result<Result<Option<String>,
     }
     // Only a promotion takes one whose promotion may have run: it may hold writes a copy (or a
     // restore of its primary) would lose.
-    if to != "promoting" && had.as_deref().is_some_and(|h| h.ends_with("promote it again")) {
+    if !to.starts_with("promoting") && had.as_deref().is_some_and(|h| h.ends_with("promote it again")) {
         return Ok(Err("may be promoted already; promote it again"));
     }
     conn.execute("INSERT INTO state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, to])?;
@@ -909,7 +972,11 @@ fn swap(app: &App, replica_id: &str, was: &str, to: &str) -> Result<bool> {
 /// Replication state for the panel: copying, reseeding, promoting, following, or failed with the
 /// reason.
 pub fn state(app: &App, replica_id: &str) -> String {
-    app.db.state::<String>(&state_key(replica_id)).unwrap_or_else(|| "following".into())
+    match app.db.state::<String>(&state_key(replica_id)) {
+        // `promoting:<the old primary>`
+        Some(s) if s.starts_with("promoting") => "promoting".into(),
+        s => s.unwrap_or_else(|| "following".into()),
+    }
 }
 
 #[cfg(test)]
@@ -944,7 +1011,7 @@ mod tests {
         assert!(swap(&app, "r", "following", "failed: x").unwrap(), "no state reads as following");
         assert_eq!(state(&app, "r"), "failed: x");
         assert!(!swap(&app, "r", "following", "failed: y").unwrap(), "read before it changed");
-        claim(&app, "r", "promoting").unwrap().unwrap();
+        claim(&app, "r", "promoting:db").unwrap().unwrap();
         assert!(!swap(&app, "r", "failed: x", "following").unwrap());
         assert_eq!(state(&app, "r"), "promoting");
     }
@@ -975,13 +1042,15 @@ mod tests {
         let spec = r#"{"database": {"engine": "mysql", "primary": "db"}}"#;
         app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('r', 'p', 'db-replica-1', 'database', ?1, 0, 0)", [spec]).unwrap();
         let r = store::service(&app, "r").unwrap().unwrap();
-        for (holding, why) in [("copying", "still taking its first copy"), ("reseeding", "copying the restored primary again"), ("promoting", "is being promoted")] {
+        let holding = [("copying", "still taking its first copy"), ("reseeding", "copying the restored primary again"), ("promoting", "is being promoted"), ("promoting:db", "is being promoted")];
+        for (holding, why) in holding {
             app.db.set_state(&state_key("r"), holding).unwrap();
             let e = promote(&app, &r).await.unwrap_err();
-            assert!(e.to_string().contains(why), "{e:#}");
-            assert_eq!(state(&app, "r"), holding);
-            assert!(held(&app, "r").is_some_and(|h| h.contains(why)));
+            assert!(e.to_string().contains(why) && e.is::<Held>(), "{e:#}");
+            assert_eq!(app.db.get_state(&state_key("r")).unwrap().as_deref(), Some(holding));
+            assert!(holds(&state(&app, "r")).is_some_and(|h| h.contains(why)));
         }
+        assert_eq!(state(&app, "r"), "promoting", "the panel's name for it");
         let saved = store::service(&app, "r").unwrap().unwrap();
         assert_eq!(saved.spec.database.and_then(|d| d.primary).as_deref(), Some("db"), "it still follows its primary");
         // A promotion that fails (no container here) gives back the state it took.
@@ -990,15 +1059,15 @@ mod tests {
                 Some(v) => app.db.set_state(&state_key("r"), v).unwrap(),
                 None => app.db.del_state(&state_key("r")).unwrap(),
             }
-            promote(&app, &r).await.unwrap_err();
+            assert!(!promote(&app, &r).await.unwrap_err().is::<Held>());
             assert_eq!(app.db.get_state(&state_key("r")).unwrap().as_deref(), had);
             assert_eq!(claim(&app, "r", "reseeding").unwrap(), Ok(had.map(String::from)), "free again");
             assert_eq!(claim(&app, "r", "promoting").unwrap(), Err("is copying the restored primary again"));
         }
     }
 
-    #[test]
-    fn a_restart_copies_again_what_it_cut_off() {
+    #[tokio::test]
+    async fn a_restart_copies_again_what_it_cut_off() {
         let app = crate::app::App::test();
         app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
         let rows = [
@@ -1007,22 +1076,69 @@ mod tests {
             ("b", "my-replica-2", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
             ("o", "or-replica-1", r#"{"database": {"engine": "mysql", "primary": "gone"}}"#),
             ("x", "promoted", r#"{"database": {"engine": "mysql"}}"#),
+            ("y", "my-replica-3", r#"{"database": {"engine": "mysql", "user": "root", "database": "shop"}}"#),
         ];
         for (id, name, spec) in rows {
             app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
         }
-        for (id, state) in [("a", "reseeding"), ("b", "promoting"), ("o", "reseeding"), ("x", "promoting"), ("deleted", "reseeding"), ("c", "copying")] {
+        for (id, state) in [("a", "reseeding"), ("b", "promoting:my"), ("o", "reseeding"), ("x", "promoting"), ("y", "promoting:my"), ("deleted", "reseeding"), ("c", "copying")] {
             app.db.set_state(&state_key(id), state).unwrap();
         }
+        store::set_project_var(&app, "p", "MY_REPLICA_3_URL", Some("old")).unwrap();
         let out: Vec<(String, String)> = cut_off(&app).unwrap().into_iter().map(|(p, r)| (p.id, r.id)).collect();
         assert_eq!(out, [("my".to_string(), "a".to_string())]);
         assert_eq!(state(&app, "a"), "reseeding", "copied again, so never following the old data meanwhile");
         assert_eq!(state(&app, "b"), "failed: a restart cut its promotion off; promote it again");
         assert_eq!(state(&app, "o"), "failed: the primary was deleted");
-        for gone in ["x", "deleted"] {
+        for gone in ["x", "y", "deleted"] {
             assert_eq!(app.db.get_state(&state_key(gone)).unwrap(), None);
         }
+        // Saved as a primary before the restart: the rest of its promotion runs now.
+        let vars = store::project_vars(&app, "p").unwrap();
+        assert_eq!(vars.keys().collect::<Vec<_>>(), ["MY_URL"], "{vars:?}");
+        assert!(vars["MY_URL"].contains("@my-replica-3:3306/shop"), "{vars:?}");
+        // So does promoting it again, when the end of a promotion failed without a restart.
+        app.db.set_state(&state_key("y"), "promoting:my").unwrap();
+        store::set_project_var(&app, "p", "MY_URL", Some("old")).unwrap();
+        let y = store::service(&app, "y").unwrap().unwrap();
+        assert_eq!(promote(&app, &y).await.unwrap(), "MY_URL");
+        assert!(store::project_vars(&app, "p").unwrap()["MY_URL"].contains("@my-replica-3:3306/shop"));
+        assert_eq!(app.db.get_state(&state_key("y")).unwrap(), None);
+        assert!(promote(&app, &y).await.unwrap_err().to_string().contains("is not a replica"));
         assert_eq!(state(&app, "c"), "copying", "a first copy resumes through its deploy");
+    }
+
+    #[tokio::test]
+    async fn a_reseed_that_fails_to_claim_fails_the_replicas_it_took() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let rows = [
+            ("my", "my", r#"{"database": {"engine": "mysql"}}"#),
+            ("a", "my-replica-1", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("b", "my-replica-2", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("c", "my-replica-3", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("d", "my-replica-4", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("e", "my-replica-5", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("f", "my-replica-6", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+        ];
+        for (id, name, spec) in rows {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
+        }
+        app.db.set_state(&state_key("b"), "failed: no").unwrap();
+        app.db.set_state(&state_key("e"), "copying").unwrap();
+        app.db.set_state(&state_key("f"), "failed: no; promote it again").unwrap();
+        app.db.exec("CREATE TRIGGER full BEFORE INSERT ON state WHEN NEW.key = 'replica:c' BEGIN SELECT RAISE(ABORT, 'disk full'); END", []).unwrap();
+        let my = store::service(&app, "my").unwrap().unwrap();
+        let e = reseed(&app, &my, None, &|_| panic!("no copy starts")).await.unwrap_err();
+        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        // They follow the data the restore replaced, and nothing will copy them again.
+        for r in ["a", "b", "d"] {
+            let s = state(&app, r);
+            assert!(s.starts_with("failed: copying the restored primary again: disk full") && s.ends_with("; remove it and add it again"), "{s}");
+        }
+        assert_eq!(state(&app, "c"), "following", "its write is the one failing");
+        assert_eq!(state(&app, "e"), "copying", "a first copy keeps it");
+        assert_eq!(state(&app, "f"), "failed: no; promote it again", "it may hold newer writes");
     }
 
     #[tokio::test]

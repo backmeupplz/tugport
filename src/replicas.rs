@@ -15,6 +15,7 @@ use crate::store::{self, Service};
 use crate::{databases, deploy, util};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -102,7 +103,9 @@ const MYSQL: Binlog = Binlog {
     dump: "mysqldump",
     position: "--source-data=1",
     at: "select Master_log_name, Master_log_pos from mysql.slave_master_info where Channel_name='' limit 1",
-    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA;",
+    // Retries the primary for 60 days (60 s apart) instead of 8.0.27+'s 10 minutes, so a long
+    // reboot or restore of the primary doesn't stop it for good. MariaDB retries ~70 days already.
+    start: "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', SOURCE_RETRY_COUNT=86400, GET_SOURCE_PUBLIC_KEY=1; START REPLICA;",
     read_only: "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;",
     resume: "START REPLICA;",
     status: "SHOW REPLICA STATUS",
@@ -807,9 +810,13 @@ async fn settle(app: &AppState, replica_id: &str, result: Result<()>, was: Optio
         Ok(()) => "following".to_string(),
         Err(e) => format!("failed: {e:#}"),
     };
-    match was {
-        Some(was) if !swap(app, replica_id, was, &to).unwrap_or(false) => return,
-        Some(_) => {}
+    match was.map(|was| swap(app, replica_id, was, &to)) {
+        Some(Ok(true)) => {}
+        Some(Ok(false)) => return,
+        Some(Err(e)) => {
+            tracing::warn!("recording the replication state of {}/{}: {e:#}", s.project, s.name);
+            return;
+        }
         None => {
             let _ = app.db.set_state(&state_key(replica_id), &to);
         }
@@ -1043,20 +1050,25 @@ impl std::fmt::Display for Held {
 impl std::error::Error for Held {}
 
 /// Look at the MySQL and MariaDB replicas every few minutes: one whose applier stopped (a change it
-/// could not apply) or whose IO thread gave up on its primary reads as following but serves old
-/// data, so it ends failed and its URLs stop leading to it, until both threads run again (a
-/// restart starts them). Once at start too, after an upgrade.
+/// could not apply) reads as following but serves old data, so it ends failed and its URLs stop
+/// leading to it. An IO thread that gave up on its primary is started again on every check, and
+/// fails the replica only if it gives up again after that. A failed replica follows again
+/// once two checks in a row find both threads running. Once at start too, after an upgrade.
 pub async fn watch(app: AppState) {
-    if let Err(e) = recheck(&app).await {
+    let seen = std::sync::Mutex::new(BTreeSet::new());
+    if let Err(e) = recheck(&app, &seen).await {
         tracing::warn!("checking the replicas: {e:#}");
     }
-    util::every(300, "checking the replicas", || recheck(&app)).await
+    util::every(300, "checking the replicas", || recheck(&app, &seen)).await
 }
 
 /// How [`watch`]'s failures start, so only those flip back: a failed first copy holds no data.
 const STOPPED: &str = "replication stopped";
 
-async fn recheck(app: &AppState) -> Result<()> {
+/// `seen`: the replicas (and the state they had) whose last check found a change that this one
+/// must confirm. Anything a check doesn't find again is forgotten, a skipped check too.
+async fn recheck(app: &AppState, seen: &std::sync::Mutex<BTreeSet<(String, String)>>) -> Result<()> {
+    let last = std::mem::take(&mut *util::lock(seen));
     // An in-place restore re-seeds the replicas one by one, and those waiting their turn may stop
     // on the restored data: the re-seed settles them.
     let restoring = || crate::backup::RESTORES.under_way();
@@ -1070,41 +1082,101 @@ async fn recheck(app: &AppState) -> Result<()> {
             continue;
         }
         let b = Binlog::of(database(&r)?.engine);
-        let status = async {
-            let c = runtime::running_replica(app, &r).await?;
-            run(app, &c, &b.sql(&format!("--connect-timeout=10 -E -e '{}'", b.status))).await
+        // `timeout` ends a client stuck on a hung server, which dropping the exec leaves behind.
+        let sql = |stmt: &str| {
+            let script = format!("timeout 50 {}", b.sql(&format!("--connect-timeout=10 -E -e '{stmt}'")));
+            let r = &r;
+            async move {
+                let c = runtime::running_replica(app, r).await?;
+                run(app, &c, &script).await
+            }
         };
         // Not running or not answering: nothing to tell yet.
-        let status = match tokio::time::timeout(Duration::from_secs(60), status).await {
-            Ok(Ok(status)) => status,
+        let status = match tokio::time::timeout(Duration::from_secs(60), sql(b.status)).await {
+            Ok(Ok(status)) => replicating(&status),
             Ok(Err(e)) => {
                 tracing::debug!("checking the replication of {}/{}: {e:#}", r.project, r.name);
                 continue;
             }
             Err(_) => continue,
         };
-        let result = match (was == "following", replicating(&status)) {
-            // Running services keep the URL they started with.
-            (true, Some(Err(why))) => Err(anyhow!("{STOPPED}: {why}. Restart the services that read from it, so they stop reading old data")),
-            (false, Some(Ok(()))) => Ok(()),
-            _ => continue,
-        };
         // A re-seed or a promote stops replication on purpose, and changes the state or the spec.
-        let still = store::service(app, &r.id)?.is_some_and(|s| s.spec.database.is_some_and(|d| d.primary.is_some()));
-        if still && !restoring() {
+        let still = || Ok::<_, anyhow::Error>(state(app, &r.id) == was && !restoring() && store::service(app, &r.id)?.is_some_and(|s| s.spec.database.is_some_and(|d| d.primary.is_some())));
+        let gave_up = matches!(status, Some(Err(Stopped::Primary(_))));
+        let mut started = false;
+        // ponytail: a claim between this look and the START can still race it; the re-seed or promote then ends failed and says what to do.
+        if gave_up && still()? {
+            started = true;
+            match tokio::time::timeout(Duration::from_secs(60), sql(b.resume)).await {
+                Ok(Ok(_)) => {
+                    if was == "following" {
+                        tracing::info!("{}/{} gave up on its primary; started it again", r.project, r.name);
+                    }
+                }
+                Ok(Err(e)) => tracing::warn!("starting the replication of {}/{} again: {e:#}", r.project, r.name),
+                Err(_) => tracing::warn!("starting the replication of {}/{} again: no answer within 60s", r.project, r.name),
+            }
+        }
+        let key = (r.id.clone(), was.clone());
+        let (result, confirm) = verdict(was == "following", status, last.contains(&key));
+        // One a claim kept from being started gets no second look yet; a START that failed does.
+        if confirm && (started || !gave_up) {
+            util::lock(seen).insert(key);
+        }
+        // Running services keep the URL they started with.
+        let result = match result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(why)) => Err(anyhow!("{STOPPED}: {why}. Restart the services that read from it, so they stop reading old data")),
+            None => continue,
+        };
+        if still()? {
             settle(app, &r.id, result, Some(&was)).await;
         }
     }
     Ok(())
 }
 
+/// What a check makes of a replica's status: the state it turns to (None: it stays), and whether
+/// the next check must see the same before it changes. `again`: the last check asked for that.
+fn verdict(following: bool, status: Option<Result<(), Stopped>>, again: bool) -> (Option<Result<(), Stopped>>, bool) {
+    match (following, status) {
+        // Started again (see `recheck`): it fails if it gives up again, however long it retries
+        // in between (a MySQL replica from before 0.1.87 retries for 10 minutes).
+        (true, Some(Err(Stopped::Primary(_)))) if !again => (None, true),
+        (true, None) => (None, again),
+        (true, Some(Err(why))) => (Some(Err(why)), false),
+        // An applier restarted on a change it can't apply reads Yes for a moment.
+        (false, Some(Ok(()))) if !again => (None, true),
+        (false, Some(Ok(()))) => (Some(Ok(())), false),
+        _ => (None, false),
+    }
+}
+
+/// Why a replica's replication stopped.
+#[derive(Debug, PartialEq)]
+enum Stopped {
+    /// The applier stopped on a change it could not apply: only a new copy fixes it.
+    Applier(String),
+    /// The IO thread gave up on the primary: starting it again may help.
+    Primary(String),
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Stopped::Applier(e) => write!(f, "it could not apply a change ({e}); remove it and add it again"),
+            Stopped::Primary(e) => write!(f, "it gave up on its primary ({e}); it is started again every 5 minutes"),
+        }
+    }
+}
+
 /// What `SHOW REPLICA STATUS` (or `SLAVE`, with `-E`) says: following when both threads run,
 /// stopped and why when either stopped on an error, otherwise nothing yet (the IO thread reads
 /// `Connecting` while the primary restarts; a `STOP REPLICA` leaves no error).
-fn replicating(status: &str) -> Option<Result<(), String>> {
+fn replicating(status: &str) -> Option<Result<(), Stopped>> {
     match stopped_on(status) {
-        Some(("SQL", e)) => Some(Err(format!("it could not apply a change ({e}); remove it and add it again"))),
-        Some((_, e)) => Some(Err(format!("it gave up on its primary ({e}); restart it once what stopped it is fixed"))),
+        Some(("SQL", e)) => Some(Err(Stopped::Applier(e.into()))),
+        Some((_, e)) => Some(Err(Stopped::Primary(e.into()))),
         None => (field(status, "IO_Running") == Some("Yes") && field(status, "SQL_Running") == Some("Yes")).then_some(Ok(())),
     }
 }
@@ -1196,18 +1268,40 @@ mod tests {
         let applier = "Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction 'e17a40ca-ed54-11f1-a96a-0242ac150002:6' at source log binlog.000002, end_log_pos 374.";
         assert_eq!(replicating(&my("Yes", "Yes", "", "")), Some(Ok(())));
         assert_eq!(replicating(&my("Connecting", "Yes", "", "")), None, "a primary restarting is no failure");
-        assert_eq!(replicating(&my("Yes", "No", "", applier)), Some(Err(format!("it could not apply a change ({applier}); remove it and add it again"))));
+        assert_eq!(replicating(&my("Yes", "No", "", applier)), Some(Err(Stopped::Applier(applier.into()))));
         let gone = "Error connecting to source 'root@db:3306'. This was attempt 10/10, with a delay of 60 seconds between attempts. Message: Unknown MySQL server host 'db' (-2)";
-        assert_eq!(replicating(&my("No", "Yes", gone, "")), Some(Err(format!("it gave up on its primary ({gone}); restart it once what stopped it is fixed"))));
+        assert_eq!(replicating(&my("No", "Yes", gone, "")), Some(Err(Stopped::Primary(gone.into()))));
+        // Started again: it retries, and reads the last attempt's error meanwhile (mysql:8.4).
+        assert_eq!(replicating(&my("Connecting", "Yes", gone, "")), None);
         assert_eq!(replicating(&my("No", "No", "", "")), None, "stopped on purpose");
         assert_eq!(replicating(&my("Yes", "Yes", "", "an error it got past")), Some(Ok(())));
         let maria = "*************************** 1. row ***************************\n              Slave_IO_Running: Yes\n             Slave_SQL_Running: No\n                 Last_IO_Error: \n                Last_SQL_Error: Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062\n       Slave_SQL_Running_State: \n";
-        assert_eq!(replicating(maria), Some(Err("it could not apply a change (Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062); remove it and add it again".into())));
+        let applier = "Could not execute Write_rows_v1 event on table x.t; Duplicate entry '1' for key 'PRIMARY', Error_code: 1062";
+        assert_eq!(replicating(maria), Some(Err(Stopped::Applier(applier.into()))));
+        assert_eq!(Stopped::Applier(applier.into()).to_string(), format!("it could not apply a change ({applier}); remove it and add it again"));
         assert_eq!(replicating(&maria.replace("Running: No", "Running: Yes")), Some(Ok(())));
         assert_eq!(replicating(""), None, "not pointed at a primary (a re-seed's reset)");
         // What `until` fails an attach on.
         assert_eq!(stopped_on(&my("No", "Yes", gone, "")), Some(("IO", gone)));
         assert_eq!(stopped_on(&my("Yes", "Yes", "", "an error it got past")), None);
+    }
+
+    #[test]
+    fn a_change_waits_for_a_second_check() {
+        let (gone, bad) = (|| Some(Err(Stopped::Primary("gone".into()))), || Some(Err(Stopped::Applier("dup".into()))));
+        // Following: a stopped applier fails at once, an IO thread that gave up only if it still has
+        // after being started again.
+        assert_eq!(verdict(true, bad(), false), (bad(), false));
+        assert_eq!(verdict(true, gone(), false), (None, true));
+        assert_eq!(verdict(true, gone(), true), (gone(), false));
+        assert_eq!(verdict(true, Some(Ok(())), true), (None, false));
+        assert_eq!(verdict(true, None, true), (None, true), "retrying between the two");
+        assert_eq!(verdict(true, None, false), (None, false));
+        // Failed: following again after two good checks in a row.
+        assert_eq!(verdict(false, Some(Ok(())), false), (None, true));
+        assert_eq!(verdict(false, Some(Ok(())), true), (Some(Ok(())), false));
+        assert_eq!(verdict(false, bad(), true), (None, false));
+        assert_eq!(verdict(false, gone(), true), (None, false));
     }
 
     #[test]
@@ -1491,7 +1585,7 @@ if [ -n "$2" ]; then at="SOURCE_LOG_FILE='$1', SOURCE_LOG_POS=$2,"
 elif [ "$(mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -N -e 'select @@gtid_mode')" = ON ]; then at="SOURCE_AUTO_POSITION=1,"
 else echo 'the copy holds no binlog position to follow from' >&2; exit 1
 fi
-mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e "SET SESSION sql_mode=''; CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', GET_SOURCE_PUBLIC_KEY=1; START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;""#
+mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e "SET SESSION sql_mode=''; CHANGE REPLICATION SOURCE TO SOURCE_HOST='$PRIMARY_HOST', SOURCE_PORT=3306, $at SOURCE_USER='root', SOURCE_PASSWORD='$pw', SOURCE_RETRY_COUNT=86400, GET_SOURCE_PUBLIC_KEY=1; START REPLICA; SET PERSIST read_only = ON; SET PERSIST super_read_only = ON;""#
         );
         assert_eq!(
             maria.start_script(),

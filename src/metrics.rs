@@ -229,7 +229,7 @@ async fn containers(app: &App, prev: &mut HashMap<String, ContainerPrev>) -> Vec
     let mut live = std::collections::HashSet::new();
     for c in list {
         let (Some(id), Some(labels)) = (c.id, c.labels) else { continue };
-        let Some(service) = labels.get(runtime::L_SERVICE) else { continue };
+        let Some(service) = runtime::owner(&labels) else { continue };
         live.insert(id.clone());
         let Some(cg) = cgroup_dir(&id) else { continue };
         let cpu_usec = read_kv(&cg.join("cpu.stat"), "usage_usec").unwrap_or(0);

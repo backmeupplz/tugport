@@ -1190,8 +1190,8 @@ async fn move_stopped(app: &AppState, s: &Service, node_id: &str) -> Result<bool
     for node in &targets {
         ship_image(app, node, s, &image, &|_| {}).await?;
     }
-    let gate = crate::sleep::turn(&s.id);
-    let mut deadline = gate.lock().await;
+    // A restore may hold the turn for hours: the drain looks at it again, and gives up after an hour.
+    let Some(mut deadline) = crate::sleep::brief_turn(&s.id).await else { return Ok(false) };
     // Only stop-first rollouts take the turn: this checks again before writing where it runs, and that
     // the servers it goes to aren't being removed meanwhile (a removal waits only for deploys).
     let unchanged = || -> Result<bool> {

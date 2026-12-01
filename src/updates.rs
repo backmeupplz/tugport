@@ -83,6 +83,9 @@ async fn install(app: &AppState, r: Release) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         bail!("the new binary does not start");
     }
+    // Restores first, however long they take, so deploys started meanwhile are waited for too
+    // (the handoff waits again for any that began since, and lets no more begin).
+    crate::backup::RESTORES.finished(false).await;
     tracing::info!("update to {} downloaded; waiting for running deploys", r.version);
     for _ in 0..600 {
         // A reload draining now execs the binary on disk: install over it and join that handoff.

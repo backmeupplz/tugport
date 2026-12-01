@@ -77,6 +77,14 @@ pub fn labels(s: &Service, deploy_id: &str, node: &str) -> [(&'static str, Strin
 /// The deploy id of a database's temporary copy for a test restore.
 pub const RESTORE_TEST: &str = "restoretest";
 
+/// The service whose usage and logs a container's labels count it in: a test restore's copy
+/// counts as its database's, which `labels` hides it from everywhere else.
+pub fn owner(labels: &HashMap<String, String>) -> Option<String> {
+    let service = labels.get(L_SERVICE)?;
+    let copy = labels.get(L_DEPLOY).is_some_and(|d| d == RESTORE_TEST);
+    Some(service.strip_suffix(&format!("-{RESTORE_TEST}")).filter(|_| copy).unwrap_or(service).to_string())
+}
+
 /// Log rotation of every container Tugport runs.
 pub const LOG_LIMITS: [(&str, &str); 2] = [("max-size", "10m"), ("max-file", "3")];
 
@@ -648,22 +656,6 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
         .await
         .with_context(|| format!("creating container {name}"))?;
     Ok(created.id)
-}
-
-/// Create and start one replica (ports unpublished) and wait until it is healthy; it is
-/// removed again if it never is.
-#[allow(clippy::too_many_arguments)]
-pub async fn start_healthy(app: &App, node: &NodeHandle, s: &Service, deploy_id: &str, replica: u32, image: &str, img: &ImageInfo, network: &str, timeout: Duration) -> Result<String> {
-    let id = create_replica(app, node, s, deploy_id, replica, image, img, network, false).await?;
-    let started = async {
-        start(app, &node.id, &id).await?;
-        wait_healthy(app, s, &node.id, &id, network, timeout, img.has_healthcheck, &|_| {}).await
-    };
-    if let Err(e) = started.await {
-        let _ = remove(app, &node.id, &id, &container_name(s, deploy_id, replica)).await;
-        return Err(e);
-    }
-    Ok(id)
 }
 
 /// Calls that wait on the daemon's own work (starting, stopping, removing, loading images) can

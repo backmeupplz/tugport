@@ -50,7 +50,7 @@ async fn collect_on(app: AppState, docker: bollard::Docker, following: Arc<Mutex
         let Ok(list) = docker.list_containers(Some(ListContainersOptions { filters: Some(filters), ..Default::default() })).await else { return };
         for c in list {
             let (Some(id), Some(labels)) = (c.id, c.labels) else { continue };
-            let Some(service) = labels.get(runtime::L_SERVICE).cloned() else { continue };
+            let Some(service) = runtime::owner(&labels) else { continue };
             if util::lock(&following).contains(&id) {
                 continue;
             }

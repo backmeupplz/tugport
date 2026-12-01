@@ -143,6 +143,8 @@ pub async fn reexec(binary: &std::path::Path, grace: Duration) -> Result<()> {
         Ok(Ok(out)) if out.status.success() => {}
         _ => bail!("{} does not run; staying on the current version", binary.display()),
     }
+    // However long they take: the restore would go on without Tugport, and the service would start on what it half wrote.
+    crate::backup::RESTORES.finished(true).await;
     drain(grace).await;
     let held = crate::util::lock(&FDS);
     for (_, fd) in held.iter() {

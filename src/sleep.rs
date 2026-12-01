@@ -39,6 +39,15 @@ pub async fn wait_for_turn(service_id: &str, log: &(dyn Fn(&str) + Sync)) -> Hel
     }
 }
 
+/// How long a sweep waits for a service's turn: a restore or a rollout may hold it for a while,
+/// and the sweep's other services would wait too (it looks again soon).
+const BRIEF: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// The service's turn, unless something holds it for longer than `BRIEF`.
+pub async fn brief_turn(service_id: &str) -> Option<Held> {
+    tokio::time::timeout(BRIEF, turn(service_id).lock_owned()).await.ok()
+}
+
 pub fn is_asleep(app: &App, service_id: &str) -> bool {
     app.db.state::<String>(&format!("asleep:{service_id}")).is_some()
 }
@@ -199,10 +208,7 @@ async fn sleep_idle(app: AppState) -> Result<()> {
         if idle() < limit {
             continue;
         }
-        let gate = turn(&s.id);
-        // Not for long: a restore or a rollout may hold the turn for a while, and every service
-        // waits for this one (the next sweep tries again).
-        let Ok(mut deadline) = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await else { continue };
+        let Some(mut deadline) = brief_turn(&s.id).await else { continue };
         // Started, stopped, deployed or woken while this waited for its turn.
         if crate::nodes::stopped(app, &s.id) || app.deployer.busy(&s.id) || idle() < limit {
             continue;
@@ -223,9 +229,7 @@ async fn sleep_idle(app: AppState) -> Result<()> {
 /// A wake-up that gave up, or whose requests all went away, leaves an asleep service's
 /// containers running: stop them once its time is up, so the next request wakes the service anew.
 async fn stop_leftovers(app: &App, s: &store::Service) {
-    let gate = turn(&s.id);
-    // Not for long: a wake-up may hold the turn (the next sweep tries again).
-    let Ok(mut deadline) = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await else { return };
+    let Some(mut deadline) = brief_turn(&s.id).await else { return };
     if !leftover(app, &s.id, &deadline) {
         return;
     }
@@ -497,6 +501,57 @@ mod tests {
         let _ = starting.await.unwrap().unwrap();
         assert_eq!(actions_of(&actions), ["stop c0", "start c0", "start c0"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A restore that fails starts what it stopped again, a crash-looping replica too (stopped, so
+    /// Docker's restart policy could not bring it back on the data meanwhile).
+    #[tokio::test]
+    async fn a_failed_restore_starts_what_it_stopped_again() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1", ""]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        runtime::start(&app, "local", "c1").await.unwrap();
+        let mut states: Vec<String> = runtime::replicas(&app, &id).await.unwrap().into_iter().map(|r| format!("{} {}", r.id, r.state)).collect();
+        states.sort();
+        assert_eq!(states, ["c0 running", "c1 restarting"]);
+        util::lock(&actions).clear();
+        let failed = crate::backup::while_stopped(&app, &id, &|_| {}, async { Err::<(), _>(anyhow!("restic failed")) }).await;
+        assert_eq!(failed.unwrap_err().to_string(), "restic failed");
+        let mut done = actions_of(&actions);
+        done.sort();
+        assert_eq!(done, ["start c0", "start c1", "stop c0", "stop c1"]);
+        assert!(turn(&id).try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stop-first rollout counts as stopped only what ran: a cancel starts that again (#107 has
+    /// the cleanup start nothing else), and a replica that was down before stays down.
+    #[tokio::test]
+    async fn a_rollout_counts_only_what_it_stopped() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1", "127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let mut held = None;
+        crate::deploy::stop_old(&app, &s, "d2", &|_| {}, &mut held).await.unwrap();
+        assert_eq!(held.as_ref().unwrap().1, ["c0"]);
+        assert!(actions_of(&actions).contains(&"stop c1".to_string()), "the stop goes to every old replica");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sweeps (putting idle services to sleep, moving a stopped one off a server) give up on a turn
+    /// something holds for long, and look again later.
+    #[tokio::test]
+    async fn a_sweep_does_not_wait_long_for_the_turn() {
+        let id = util::id();
+        let held = turn(&id).lock_owned().await;
+        let started = Instant::now();
+        assert!(brief_turn(&id).await.is_none());
+        assert!(started.elapsed() >= BRIEF);
+        drop(held);
+        assert!(brief_turn(&id).await.is_some());
     }
 
     /// An in-place database restore picks its replica under the service's turn, once whatever

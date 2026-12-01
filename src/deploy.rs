@@ -445,18 +445,13 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
         old = stop_old(app, s, deploy_id, &|l| log.line(l), turn).await?;
     }
 
-    // (node, container id, container name)
-    let mut created: Vec<(String, String, String)> = vec![];
+    let mut created: Created = vec![];
     let result: Result<()> = async {
         {
             // A start-first rollout starts its containers under the service's turn too (not through
             // the health checks): not on a volume being restored, nor in the middle of a stop.
             let _starting = if turn.is_none() { Some(crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await) } else { None };
-            for (i, node) in (1..).zip(&nodes) {
-                let id = runtime::create_replica(app, node, s, deploy_id, i, image, &img, &network, i == 1).await?;
-                created.push((node.id.clone(), id.clone(), runtime::container_name(s, deploy_id, i)));
-                runtime::start(app, &node.id, &id).await?;
-            }
+            start_replicas(app, s, deploy_id, image, &img, &network, &nodes, 1, &mut created).await?;
         }
         log.line(&format!("Started {}; checking health", containers(created.len())));
         for (node, id, _) in &created {
@@ -529,6 +524,21 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
     Ok(())
 }
 
+/// (server, container id, container name) of replicas a rollout or scale-up started.
+type Created = Vec<(String, String, String)>;
+
+/// Create and start a replica of `deploy_id` on each of `nodes`, numbered from `first` (the first
+/// replica publishes the ports), for a caller holding the service's turn, adding each to `created`.
+#[allow(clippy::too_many_arguments)]
+async fn start_replicas(app: &App, s: &Service, deploy_id: &str, image: &str, img: &runtime::ImageInfo, network: &str, nodes: &[std::sync::Arc<crate::nodes::NodeHandle>], first: u32, created: &mut Created) -> Result<()> {
+    for (i, node) in (first..).zip(nodes) {
+        let id = runtime::create_replica(app, node, s, deploy_id, i, image, img, network, i == 1).await?;
+        created.push((node.id.clone(), id.clone(), runtime::container_name(s, deploy_id, i)));
+        runtime::start(app, &node.id, &id).await?;
+    }
+    Ok(())
+}
+
 /// Stop the old version (every replica but `deploy_id`'s) for a stop-first rollout, under the
 /// service's turn, which goes in `held` as soon as it is taken (for the rollout to hold until it
 /// ends, and a cancel until its cleanup is done) with each replica sent a stop, and return the old version as it was listed
@@ -546,7 +556,10 @@ pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn
     // new one: `stop` kills what it could not stop, and if the old version still runs, the new
     // one fails to start or to become healthy and the old one keeps serving.
     for r in &old {
-        sent.push(r.id.clone());
+        // Only what runs is started again after a cancel; the stop is a no-op for the rest.
+        if crate::sleep::up(r) {
+            sent.push(r.id.clone());
+        }
         if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
             log(&format!("Warning: could not stop {}: {e:#}", r.name));
         }
@@ -589,7 +602,7 @@ pub async fn scale(app: &AppState, s: &Service, want: u32) -> Result<()> {
     // before, which can take minutes.
     let gate = crate::sleep::turn(&s.id);
     let mut targets = vec![];
-    let _turn = if want > n {
+    let turn = if want > n {
         let existing: Vec<String> = reps.iter().map(|r| r.node.clone()).collect();
         targets = crate::nodes::place(app, s, want - n, &existing).await?;
         for node in &targets {
@@ -607,12 +620,29 @@ pub async fn scale(app: &AppState, s: &Service, want: u32) -> Result<()> {
     if want > n {
         let network = runtime::ensure_network(app, &s.project).await?;
         let img = runtime::image_info(app, &image).await?;
-        let mut next = reps.iter().map(|r| r.replica).max().unwrap_or(0);
-        for node in targets {
-            next += 1;
-            runtime::start_healthy(app, &node, s, &live, next, &image, &img, &network, health_timeout(s)).await.context("a new replica did not become healthy")?;
+        let next = reps.iter().map(|r| r.replica).max().unwrap_or(0) + 1;
+        // Started under the turn, checked without it, like a start-first rollout: a stop or a
+        // stop-first rollout waits for the starts only, not for the health checks too.
+        let mut created: Created = vec![];
+        let started = start_replicas(app, s, &live, &image, &img, &network, &targets, next, &mut created).await;
+        drop(turn);
+        // After a failed health check the healthy ones before it serve, and the rest are removed;
+        // after a failed start, all of them (none was checked).
+        let mut failed = started.err();
+        for (node, id, name) in &created {
+            if failed.is_none()
+                && let Err(e) = runtime::wait_healthy(app, s, node, id, &network, health_timeout(s), img.has_healthcheck, &|_| {}).await
+            {
+                failed = Some(e);
+            }
+            if failed.is_some() {
+                let _ = runtime::remove(app, node, id, name).await;
+            }
         }
         crate::proxy::reload(app);
+        if let Some(e) = failed {
+            return Err(e.context("a new replica did not become healthy"));
+        }
     } else if want < n {
         reps.sort_by_key(|r| std::cmp::Reverse(r.replica));
         reps.truncate((n - want) as usize);

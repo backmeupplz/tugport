@@ -278,6 +278,53 @@ pub fn test_restore_under_way(app: &App) -> bool {
     app.db.rows("SELECT 1 FROM backup_runs WHERE status = 'running' AND kind = 'test-restore' LIMIT 1", [], |_| Ok(())).map_or(true, |r| !r.is_empty())
 }
 
+/// Restores under way that stop a service or load its database in place: a restart (an update or
+/// a reload) waits for them, since the restore would go on writing without Tugport, which would
+/// then start the service on what it half wrote. Once a restart waits (closed), none can begin.
+pub struct Restores(Mutex<(usize, bool)>);
+
+pub static RESTORES: Restores = Restores(Mutex::new((0, false)));
+
+/// One restore counted in `RESTORES` while alive.
+pub struct Restoring(&'static Restores);
+
+impl Restores {
+    pub fn begin(&'static self) -> Result<Restoring> {
+        let mut gate = util::lock(&self.0);
+        if gate.1 {
+            bail!("Tugport is restarting; try the restore again once it is back");
+        }
+        gate.0 += 1;
+        Ok(Restoring(self))
+    }
+
+    /// Wait until no restore is under way; with `close`, let none begin from now on (only right
+    /// before a restart that cannot fail any more: nothing opens it again).
+    pub async fn finished(&self, close: bool) {
+        let mut said = false;
+        loop {
+            {
+                let mut gate = util::lock(&self.0);
+                gate.1 |= close;
+                if gate.0 == 0 {
+                    return;
+                }
+                if !said {
+                    tracing::info!("waiting for {} restore(s) to finish before restarting", gate.0);
+                    said = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        util::lock(&self.0.0).0 -= 1;
+    }
+}
+
 /// Runs left mid-way by a crash or restart: mark them failed.
 pub fn recover_interrupted(app: &App) -> Result<()> {
     app.db.exec("UPDATE backup_runs SET status = 'failed', error = 'Tugport restarted during this run', finished_at = ?1 WHERE status = 'running'", [util::now()])?;
@@ -616,8 +663,9 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
         let (node, id, name) = scratch_database(app, &s).await?;
         (node, id, Some(name), None)
     } else {
+        let restoring = RESTORES.begin()?;
         let (turn, r) = in_place(app, &s, &|l| log.line(l)).await?;
-        (r.node, r.id, None, Some(turn))
+        (r.node, r.id, None, Some((turn, restoring)))
     };
     // The temporary copy goes whatever happens from here on.
     let result = async {
@@ -747,6 +795,7 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
     let (host, path, what) = job_data(app, j)?;
     // Before anything stops, so the service keeps running while S3 thaws the data.
     thaw(crate::nodes::docker_cli(app, &volume_node(app, j))?, repo, snapshot, &path, false, log).await?;
+    let _restoring = RESTORES.begin()?;
     let restore = async {
         let mount = format!("{host}:{path}");
         let cli = crate::nodes::docker_cli(app, &volume_node(app, j))?;
@@ -763,15 +812,19 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
 /// Run `work` with the service's running containers stopped, and start them again afterwards,
 /// also when stopping one or `work` fails. All under the service's turn, so nothing starts it on
 /// the data meanwhile: a start, restart, wake-up or stop-first rollout waits until it is done (for
-/// as long as a restore takes), the health watcher and the autoscaler leave it alone.
+/// as long as a restore takes), the health watcher and the autoscaler leave it alone. A start-first
+/// deploy's new version, started but still in its health checks, is stopped too (it would write to
+/// the data) and stays down, so that deploy fails; deploy again once this is done.
 pub(crate) async fn while_stopped<T>(app: &App, sid: &str, log: &(dyn Fn(&str) + Sync), work: impl Future<Output = Result<T>>) -> Result<T> {
     let _turn = crate::sleep::wait_for_turn(sid, log).await;
     // Crash-looping ones too: Docker brings them back until they are stopped.
     let users: Vec<runtime::Replica> = runtime::replicas(app, sid).await?.into_iter().filter(crate::sleep::up).collect();
+    let (live, running) = (runtime::live_deploy(app, sid), app.deployer.running());
     let mut stopped = vec![];
     let res = async {
         for r in &users {
-            log(&format!("Stopping {}…", r.name));
+            let deploying = if live.as_deref() != Some(r.deploy.as_str()) && running.contains(&r.deploy) { " (of a deploy under way, which fails)" } else { "" };
+            log(&format!("Stopping {}{deploying}…", r.name));
             runtime::stop(app, &r.node, &r.id, 30).await?;
             stopped.push(r);
         }
@@ -862,6 +915,39 @@ mod tests {
         assert_eq!(copy.name, "db-restoretest");
         assert_eq!(copy.spec.mounts.iter().map(Mount::target).collect::<Vec<_>>(), ["/etc/postgresql/postgresql.conf"]);
         assert!(!copy.spec.host_network && !copy.spec.privileged && !copy.spec.docker_socket);
+        // Labelled as no service, so listing the database's replicas (by its service label) leaves
+        // it out, while its usage and logs still count as the database's.
+        let labels: std::collections::HashMap<String, String> =
+            runtime::labels(&copy, runtime::RESTORE_TEST, "local").into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_ne!(labels[runtime::L_SERVICE], "s");
+        assert_eq!(runtime::owner(&labels).as_deref(), Some("s"));
+        let real: std::collections::HashMap<String, String> = runtime::labels(&s, "d1", "local").into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!((real[runtime::L_SERVICE].as_str(), runtime::owner(&real).as_deref()), ("s", Some("s")));
+    }
+
+    /// A restart waits for the restores under way, however long they take, and none begins after it.
+    #[tokio::test]
+    async fn a_restart_waits_for_restores() {
+        static GATE: Restores = Restores(Mutex::new((0, false)));
+        let restoring = GATE.begin().unwrap();
+        let closing = tokio::spawn(GATE.finished(true));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!closing.is_finished());
+        // Not held off by restores that keep coming.
+        assert!(GATE.begin().is_err());
+        drop(restoring);
+        tokio::time::timeout(Duration::from_secs(5), closing).await.unwrap().unwrap();
+        assert!(GATE.begin().is_err());
+        // A second restart does not wait for the first.
+        tokio::time::timeout(Duration::from_secs(1), GATE.finished(true)).await.unwrap();
+        // An update waiting for restores before its other checks lets them begin meanwhile.
+        static OPEN: Restores = Restores(Mutex::new((0, false)));
+        let restoring = OPEN.begin().unwrap();
+        let waiting = tokio::spawn(OPEN.finished(false));
+        let another = OPEN.begin().unwrap();
+        drop((restoring, another));
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        drop(OPEN.begin().unwrap());
     }
 
     #[test]

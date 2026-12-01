@@ -9,7 +9,12 @@ pub struct Preset {
     fallback_version: &'static str,
     pub port: u16,
     pub health: &'static str,
-    /// Dump to stdout (backups) and restore from stdin.
+    /// Dump to stdout (backups) and restore from stdin. MySQL and MariaDB name their host (`localhost`
+    /// is the container's own socket) because a mounted option file's `host=` beats every variable
+    /// `local` clears, and `--protocol=socket` does not: mysql refuses it and mariadb ignores it.
+    /// ponytail: the default socket wins over a loopback `host=` too, so a server whose socket moved
+    /// only in `[mysqld]` (its clients reaching it over 127.0.0.1) is not reached; `127.0.0.1` instead
+    /// would break skip-networking and `root@localhost`. Read the server's socket if that turns up.
     pub dump: &'static str,
     pub restore: &'static str,
     /// Prints how many tables, collections or keys there are (checks a test restore).
@@ -47,17 +52,17 @@ pub fn preset(engine: Engine) -> Preset {
         Engine::Mysql => Preset {
             repo: "mysql", fallback_version: "9", port: 3306,
             health: "mysqladmin ping -h 127.0.0.1 -uroot -p\"$MYSQL_ROOT_PASSWORD\" --silent",
-            dump: "mysqldump --single-transaction --routines --triggers --all-databases -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
-            restore: "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
-            count: "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -e \"select count(*) from information_schema.tables where table_schema not in ('mysql','sys','information_schema','performance_schema')\"",
+            dump: "mysqldump -h localhost --single-transaction --routines --triggers --all-databases -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
+            restore: "mysql -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\"",
+            count: "mysql -h localhost -uroot -p\"$MYSQL_ROOT_PASSWORD\" -N -e \"select count(*) from information_schema.tables where table_schema not in ('mysql','sys','information_schema','performance_schema')\"",
             dump_file: "dump.sql", password_var: "MYSQL_PASSWORD",
         },
         Engine::Mariadb => Preset {
             repo: "mariadb", fallback_version: "11", port: 3306,
             health: "healthcheck.sh --connect --innodb_initialized",
-            dump: "mariadb-dump --single-transaction --routines --triggers --all-databases -uroot -p\"$MARIADB_ROOT_PASSWORD\"",
-            restore: "mariadb -uroot -p\"$MARIADB_ROOT_PASSWORD\"",
-            count: "mariadb -uroot -p\"$MARIADB_ROOT_PASSWORD\" -N -e \"select count(*) from information_schema.tables where table_schema not in ('mysql','sys','information_schema','performance_schema')\"",
+            dump: "mariadb-dump -h localhost --single-transaction --routines --triggers --all-databases -uroot -p\"$MARIADB_ROOT_PASSWORD\"",
+            restore: "mariadb -h localhost -uroot -p\"$MARIADB_ROOT_PASSWORD\"",
+            count: "mariadb -h localhost -uroot -p\"$MARIADB_ROOT_PASSWORD\" -N -e \"select count(*) from information_schema.tables where table_schema not in ('mysql','sys','information_schema','performance_schema')\"",
             dump_file: "dump.sql", password_var: "MARIADB_PASSWORD",
         },
         Engine::Mongo => Preset {
@@ -182,6 +187,15 @@ mod tests {
         // Hosts that can only be the container itself still steer the client to its server.
         let own = [("PGHOST", "/tmp"), ("PGHOSTADDR", "127.0.0.1"), ("MYSQL_HOST", "localhost"), ("MARIADB_HOST", "::1"), ("PGPORT", "5432"), ("MYSQL_TCP_PORT", "3306")];
         assert_eq!(run(&own), "/tmp|127.0.0.1||localhost|::1|5432|3306\nsecond\n");
+    }
+
+    #[test]
+    fn mysql_commands_name_their_own_host() {
+        for p in [preset(Engine::Mysql), preset(Engine::Mariadb)] {
+            for cmd in [p.dump, p.restore, p.count] {
+                assert!(cmd.contains(" -h localhost "), "{cmd}");
+            }
+        }
     }
 
     #[test]

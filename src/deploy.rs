@@ -350,14 +350,18 @@ fn summary(d: &Deploy) -> String {
     }
 }
 
-/// A stop-first rollout's or Compose stack's hold on the service: its turn, and the old replicas it sent a stop.
+/// A stop-first rollout's or Compose stack's hold on the service: its turn, and the old replicas
+/// that were up when it sent them a stop.
 pub(crate) type Stopping = (crate::sleep::Held, Vec<String>);
 
-/// After a cancel: drop this deploy's containers unless it already took traffic. Under the
-/// rollout's turn if it had one, or the service's: a start or restart in between would start
-/// the old version next to the new one, or one that is about to go.
+/// After a cancel: drop this deploy's containers unless it already took traffic, and start again
+/// only what the deploy stopped while it was up. Under the rollout's turn if it had one, or the
+/// service's: a start or restart in between would start the old version next to the new one, or
+/// one that is about to go.
 pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<Stopping>) {
-    // What the rollout sent a stop is started again; the rest of the old version is left alone.
+    // The rest of the old version is left alone, down or not: a Compose stack's one-shot service
+    // that exited on purpose must not run again. A Compose deploy sends no stops of its own (what
+    // `up` stops it recreates, and a cancel mid-`up` leaves those services down).
     let (_turn, sent) = match turn {
         Some(stopping) => stopping,
         None => (crate::sleep::turn(&s.id).lock_owned().await, vec![]),
@@ -368,14 +372,10 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
         // A deploy that went live keeps its containers; one that never took traffic loses them.
         if went_live != (r.deploy == deploy_id) {
             let _ = runtime::stop_and_remove(app, &r, 10).await;
-        } else if !went_live && live.as_deref() == Some(r.deploy.as_str()) && !crate::nodes::stopped(app, &s.id) {
+        } else if !went_live && sent.contains(&r.id) && live.as_deref() == Some(r.deploy.as_str()) && !crate::nodes::stopped(app, &s.id) {
             // A stop-first rollout cancelled after stopping the live version: start it again. Docker
             // finishes a stop whose call was dropped, and shows the container running until then.
-            if sent.contains(&r.id) {
-                let _ = runtime::stop(app, &r.node, &r.id, 30).await;
-            } else if r.state == "running" {
-                continue;
-            }
+            let _ = runtime::stop(app, &r.node, &r.id, 30).await;
             let _ = runtime::start(app, &r.node, &r.id).await;
         }
     }
@@ -541,10 +541,10 @@ async fn start_replicas(app: &App, s: &Service, deploy_id: &str, image: &str, im
 
 /// Stop the old version (every replica but `deploy_id`'s) for a stop-first rollout, under the
 /// service's turn, which goes in `held` as soon as it is taken (for the rollout to hold until it
-/// ends, and a cancel until its cleanup is done) with each replica sent a stop, and return the old version as it was listed
-/// under the turn. A start, restart, wake-up or health-watcher restart under way
-/// finishes first, and one that comes later acts on what is live by then. Nothing that holds a
-/// turn waits for a deploy.
+/// ends, and a cancel until its cleanup is done) with the replicas that were up when it sent them
+/// a stop, and return the old version as it was listed under the turn. A start, restart, wake-up
+/// or health-watcher restart under way finishes first, and one that comes later acts on what is
+/// live by then. Nothing that holds a turn waits for a deploy.
 pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync), held: &mut Option<Stopping>) -> Result<Vec<Replica>> {
     let turn = crate::sleep::wait_for_turn(&s.id, log).await;
     let sent = &mut held.insert((turn, vec![])).1;

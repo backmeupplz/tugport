@@ -477,6 +477,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A cancelled deploy that stopped nothing, like a Compose stack's `up`, starts nothing again:
+    /// a container of the live version that exited on purpose (a one-shot migration) stays down,
+    /// and a stop-first rollout's cancel starts only what was up when it stopped it.
+    #[tokio::test]
+    async fn a_cancel_starts_only_what_the_deploy_stopped() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1", "127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        util::lock(&actions).clear();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", Some((turn(&id).lock_owned().await, vec![]))).await;
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", None).await;
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        // A stop-first rollout's cancel starts what it stopped, not what was already down.
+        let mut held = None;
+        crate::deploy::stop_old(&app, &s, "d2", &|_| {}, &mut held).await.unwrap();
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", held).await;
+        assert_eq!(actions_of(&actions), ["stop c0", "stop c1", "stop c0", "start c0"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A volume restore stops the service and starts it again under its turn: a start asked for
     /// meanwhile waits until the restore is done.
     #[tokio::test]

@@ -20,6 +20,19 @@ pub struct Preset {
     pub password_var: &'static str,
 }
 
+/// `script` with the variables that point Postgres and MySQL/MariaDB clients at another server
+/// cleared, so it reaches the container's own server: a service that sets `PGHOST` to its own name
+/// would otherwise send a test restore's `pg_restore --clean` to the live database. Every command
+/// Tugport itself runs against a database through `docker exec` (dumps, restores, counts, replica
+/// setup) goes through this; health checks and the user's console don't. A host that can only be
+/// the container (one socket folder, loopback) stays, but not a list, which libpq falls through.
+/// Ports stay too: the server listens on `PGPORT`/`MYSQL_TCP_PORT` as well.
+pub fn local(script: &str) -> String {
+    let keep = |v: &str| format!("case \"${{{v}-}}\" in *,*) unset {v} ;; /*|localhost|127.0.0.1|::1) ;; *) unset {v} ;; esac\n");
+    let hosts: String = ["PGHOST", "PGHOSTADDR", "MYSQL_HOST", "MARIADB_HOST"].map(keep).concat();
+    format!("unset PGSERVICE\n{hosts}{script}")
+}
+
 pub fn preset(engine: Engine) -> Preset {
     match engine {
         Engine::Postgres => Preset {
@@ -157,6 +170,18 @@ fn newest_stable<'a>(tags: impl Iterator<Item = &'a str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The client host variables a service may set are gone for every line of the script; ports stay.
+    #[test]
+    fn local_clears_client_hosts() {
+        let script = "echo \"${PGHOST-}|${PGHOSTADDR-}|${PGSERVICE-}|${MYSQL_HOST-}|${MARIADB_HOST-}|$PGPORT|$MYSQL_TCP_PORT\"\necho second";
+        let hostile = [("PGHOST", "/tmp,db"), ("PGHOSTADDR", "10.0.0.2"), ("PGSERVICE", "live"), ("MYSQL_HOST", "db"), ("MARIADB_HOST", "db"), ("PGPORT", "5433"), ("MYSQL_TCP_PORT", "3307")];
+        let run = |env: &[(&str, &str)]| String::from_utf8(std::process::Command::new("sh").args(["-c", &local(script)]).envs(env.iter().copied()).output().unwrap().stdout).unwrap();
+        assert_eq!(run(&hostile), "|||||5433|3307\nsecond\n");
+        // Hosts that can only be the container itself still steer the client to its server.
+        let own = [("PGHOST", "/tmp"), ("PGHOSTADDR", "127.0.0.1"), ("MYSQL_HOST", "localhost"), ("MARIADB_HOST", "::1"), ("PGPORT", "5432"), ("MYSQL_TCP_PORT", "3306")];
+        assert_eq!(run(&own), "/tmp|127.0.0.1||localhost|::1|5432|3306\nsecond\n");
+    }
 
     #[test]
     fn picks_newest_stable_tag() {

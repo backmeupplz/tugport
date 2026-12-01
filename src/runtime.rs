@@ -501,6 +501,10 @@ fn init_sh(script: &str) -> Vec<String> {
     [secrets::INIT_PATH, "exec", "--", "sh", "-c", script].map(String::from).into()
 }
 
+fn exec_cmd(script: &str) -> Vec<String> {
+    init_sh(&crate::databases::local(script))
+}
+
 /// None for an empty list or map, which Docker reads as "leave the default".
 fn non_empty<C: Default + PartialEq>(c: C) -> Option<C> {
     (c != C::default()).then_some(c)
@@ -839,11 +843,11 @@ pub async fn http_ok(ip: &str, port: u16, path: &str, strict: bool) -> bool {
     }
 }
 
-/// Run a shell command in a replica (through Tugport's init, so with its environment) and
-/// return its exit code and output.
+/// Run a shell command in a database replica (through Tugport's init, so with its environment,
+/// against its own server: see `databases::local`) and return its exit code and output.
 pub async fn exec(app: &App, r: &Replica, script: &str) -> Result<(i64, String)> {
     let docker = app.docker_on(&r.node)?;
-    let config = bollard::models::ExecConfig { attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(init_sh(script)), ..Default::default() };
+    let config = bollard::models::ExecConfig { attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(exec_cmd(script)), ..Default::default() };
     let created = docker.create_exec(&r.id, config).await.with_context(|| format!("running a command in {}", r.name))?;
     let text = match docker.start_exec(&created.id, None).await? {
         bollard::exec::StartExecResults::Attached { output, .. } => text(output).await,
@@ -962,6 +966,8 @@ mod tests {
         let h = Health { kind: HealthKind::Command, command: Some("curl -f localhost".into()), ..Default::default() };
         let test = healthcheck(&h).and_then(|c| c.test).unwrap_or_default();
         assert_eq!(test, ["CMD", secrets::INIT_PATH, "exec", "--", "sh", "-c", "curl -f localhost"]);
+        // A database replica's commands reach its own server whatever host its env names.
+        assert_eq!(exec_cmd("psql").last().unwrap(), &crate::databases::local("psql"));
         assert!(healthcheck(&Health::default()).is_none());
         assert_eq!(non_empty(Vec::<String>::new()), None);
         assert_eq!(listed_name(Some(vec!["/web-1".into()])), "web-1");

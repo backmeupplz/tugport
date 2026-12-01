@@ -200,15 +200,16 @@ fn volume_node(app: &App, j: &Job) -> String {
     j.service_id.as_ref().and_then(|sid| app.db.state::<String>(&format!("pin:{sid}"))).unwrap_or_else(|| "local".into())
 }
 
-/// `docker exec` of a shell command in a container, through Tugport's init (so with the
-/// container's environment). `stdin` keeps standard input open for a pipe.
+/// `docker exec` of a shell command in a database's container, through Tugport's init (so with
+/// the container's environment), against its own server (see `databases::local`). `stdin` keeps
+/// standard input open for a pipe.
 pub fn exec_cli(app: &App, node: &str, container: &str, stdin: bool, script: &str) -> Result<Command> {
     let mut c = crate::nodes::docker_cli(app, node)?;
     c.arg("exec");
     if stdin {
         c.arg("-i");
     }
-    c.args([container, crate::secrets::INIT_PATH, "exec", "--", "sh", "-c", script]);
+    c.args([container, crate::secrets::INIT_PATH, "exec", "--", "sh", "-c", &databases::local(script)]);
     Ok(c)
 }
 
@@ -901,6 +902,13 @@ pub fn valid_schedule(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dumps, restores and counts reach the container's own server whatever host its env names.
+    #[test]
+    fn database_commands_stay_local() {
+        let c = exec_cli(&crate::app::App::test(), "local", "c1", true, "pg_restore").unwrap();
+        assert_eq!(c.as_std().get_args().last().unwrap().to_str().unwrap(), databases::local("pg_restore"));
+    }
 
     /// A test restore's copy never mounts the database's data, whether a volume or a server folder.
     #[test]

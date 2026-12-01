@@ -682,7 +682,7 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
         })
         .await?;
         if !test {
-            let replicas = crate::replicas::reseed(app, &s, &|l| log.line(l)).await.unwrap_or_else(|e| format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."));
+            let replicas = crate::replicas::reseed(app, &s, None, &|l| log.line(l)).await.unwrap_or_else(|e| format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."));
             return Ok(format!("Restored in place.{replicas}"));
         }
         log.line("Counting what the copy holds…");
@@ -813,11 +813,21 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
         log.line(&format!("Restoring {what}…"));
         log.run(restic_on(cli, repo, &[mount], &["restore", "--json", snapshot, "--target", "/", "--include", &path])).await
     };
-    match &j.service_id {
-        Some(sid) => while_stopped(app, sid, &|l| log.line(l), restore).await?,
-        None => restore.await?,
+    let Some(sid) = &j.service_id else {
+        restore.await?;
+        return Ok(format!("Restored {what}."));
     };
-    Ok(format!("Restored {what}."))
+    while_stopped(app, sid, &|l| log.line(l), restore).await?;
+    // A database's replicas hold what it wrote after the snapshot, and its binary log no longer
+    // has it: copy it to them again, in its turn, so no deploy or stop cuts the copy off.
+    let replicas = match store::service(app, sid).ok().flatten().filter(|s| s.spec.database.is_some()) {
+        Some(s) => {
+            let _turn = crate::sleep::wait_for_turn(sid, &|l| log.line(l)).await;
+            crate::replicas::reseed(app, &s, Some(&host), &|l| log.line(l)).await.unwrap_or_else(|e| format!(" Copying it to its replicas again failed ({e:#}); remove them and add them again."))
+        }
+        None => String::new(),
+    };
+    Ok(format!("Restored {what}.{replicas}"))
 }
 
 /// Run `work` with the service's running containers stopped, and start them again afterwards,

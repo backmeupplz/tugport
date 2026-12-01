@@ -55,8 +55,8 @@ pub async fn list(State(app): State<AppState>, a: Auth, Path(id): Path<String>) 
 /// it. Use it when the primary is lost; both would take writes if the old one comes back.
 pub async fn promote(State(app): State<AppState>, a: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let s = service_or_404(&app, &a, &id, Role::Admin)?;
-    if replicas::copying_now(&app, &s.id) {
-        return Err(ApiError::conflict(format!("{} is still taking its first copy of the primary; promote it once that finishes", s.name)));
+    if let Some(why) = replicas::held(&app, &s.id) {
+        return Err(ApiError::conflict(format!("{} {why}; promote it once that finishes", s.name)));
     }
     let (app2, s2) = (app.clone(), s.clone());
     let var = detached(async move { replicas::promote(&app2, &s2).await }).await?.map_err(bad)?;

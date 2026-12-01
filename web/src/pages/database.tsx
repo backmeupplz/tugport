@@ -11,16 +11,18 @@ interface ReadReplica {
   name: string;
   state: string;
   nodes: string[];
-  /** "copying", "following" or "failed: <reason>". */
+  /** "copying", "reseeding", "promoting", "following" or "failed: <reason>". */
   replication: string;
 }
 
 const ENGINES: Record<string, string> = { postgres: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB", mongo: "MongoDB", redis: "Redis" };
 
+const LABELS: Record<string, string> = { copying: "copying the data", reseeding: "copying the data again", promoting: "promoting" };
+
 /** Replication as a pill, with the reason when it failed. */
 function Replication(props: { state: string }) {
   const failed = props.state.startsWith("failed");
-  const label = props.state === "copying" ? "copying the data" : failed ? "not replicating" : props.state;
+  const label = failed ? "not replicating" : (LABELS[props.state] ?? props.state);
   return (
     <>
       <Pill state={failed ? "failed" : props.state} label={label} />

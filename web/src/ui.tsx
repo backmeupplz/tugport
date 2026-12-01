@@ -533,6 +533,8 @@ const TONE: Record<string, string> = {
   asleep: "info",
   following: "ok",
   copying: "warn",
+  reseeding: "warn",
+  promoting: "warn",
   online: "ok",
   joining: "warn",
   joined: "ok",

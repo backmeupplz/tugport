@@ -62,8 +62,13 @@ psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc 'select pg_reload_conf()'"#;
 const REDIS_REPLICA: &str = r#"if [ -f /data/.tugport-primary ]; then exec redis-server --requirepass "$REDIS_PASSWORD" --appendonly yes; fi
 exec redis-server --requirepass "$REDIS_PASSWORD" --masterauth "$REDIS_PASSWORD" --replicaof "$PRIMARY_HOST" 6379 --appendonly yes"#;
 
-/// Root's password, quoted for SQL (`'` doubled).
-const SQL_PW: &str = r#"pw=$(printf %s "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" | sed "s/'/''/g")"#;
+/// Root's password, quoted for SQL (`\` and `'` doubled). Only right with backslash escapes
+/// on, so the statement it goes into sets an empty session sql_mode first ([`START_MODE`]).
+const SQL_PW: &str = r#"pw=$(printf %s "${MYSQL_ROOT_PASSWORD:-$MARIADB_ROOT_PASSWORD}" | sed -e 's/\\/\\\\/g' -e "s/'/''/g")"#;
+
+/// Turns off a `NO_BACKSLASH_ESCAPES` (or `ANSI_QUOTES`) the server's sql_mode may have, which
+/// would read [`SQL_PW`]'s doubled `\` as two.
+const START_MODE: &str = "SET SESSION sql_mode='';";
 
 /// What MySQL and MariaDB call the parts of binlog replication.
 struct Binlog {
@@ -129,6 +134,11 @@ impl Binlog {
 
     fn sql(&self, args: &str) -> String {
         self.root(self.client, args)
+    }
+
+    /// Points the replica at its primary and starts following.
+    fn start_script(&self) -> String {
+        format!("{SQL_PW}\n{}", self.sql(&format!("-e \"{START_MODE} {} {}\"", self.start, self.read_only)))
     }
 }
 
@@ -516,7 +526,7 @@ async fn attach(app: &AppState, primary: &Service, replica: &Service) -> Result<
             let producer = crate::backup::exec_cli(app, &src.node, &src.id, false, &dump)?;
             let consumer = crate::backup::exec_cli(app, &dst.node, &dst.id, true, &b.sql(""))?;
             crate::backup::pipe(producer, consumer, &|_, _| {}).await.context("copying the primary's data")?;
-            run(app, &dst, &format!("{SQL_PW}\n{}", b.sql(&format!("-e \"{} {}\"", b.start, b.read_only)))).await.context("starting replication")?;
+            run(app, &dst, &b.start_script()).await.context("starting replication")?;
             until(app, &dst, &status, b.following, wait).await
         }
         Engine::Mongo => {
@@ -802,6 +812,20 @@ mod tests {
             MYSQL.sql(&format!("-e '{RESEED_RESET}'")),
             r#"mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'"#
         );
+    }
+
+    #[test]
+    fn root_password_is_quoted_for_sql() {
+        // A `\` left alone is an SQL escape: `p\z` reached the replica as `pz` (mariadb:11).
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("{SQL_PW}\nprintf %s \"$pw\"")])
+            .env("MARIADB_ROOT_PASSWORD", r#"p a'ss#"x$y\z\"#)
+            .env_remove("MYSQL_ROOT_PASSWORD")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), r#"p a''ss#"x$y\\z\\"#);
+        let script = MARIADB.start_script();
+        assert!(script.contains(r#"-e "SET SESSION sql_mode=''; CHANGE MASTER TO"#), "{script}");
     }
 
     #[tokio::test]

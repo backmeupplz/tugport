@@ -391,26 +391,96 @@ async fn follow(app: AppState, primary_id: String, replica_id: String, deploy_id
         live(&app, &deploy_id).await?;
         let primary = store::service(&app, &primary_id)?.ok_or_else(|| anyhow!("the primary was deleted"))?;
         let replica = store::service(&app, &replica_id)?.ok_or_else(|| anyhow!("the replica was deleted"))?;
-        attach(&app, &primary, &replica).await?;
-        publish_urls(&app, &primary)
+        attach(&app, &primary, &replica).await
     }
     .await;
-    let name = store::service(&app, &replica_id).ok().flatten();
+    settle(&app, &replica_id, result).await;
+}
+
+/// Copy a MySQL primary to its replicas again once a dump was restored into it in place. The dump
+/// keeps the load out of the binary log (replayed on a replica, its `mysql` tables stop the
+/// applier), so they would go on from the old data. MariaDB's dump is binlogged, and its replicas
+/// (following by position, as `attach` sets them up) apply it and keep following: checked on
+/// 10.11 and 11.8. Run under the restore's guard, so a graceful restart waits for it (a crash
+/// before a replica's reset leaves it following the old data). Returns what became of them, for
+/// the restore's result.
+pub async fn reseed(app: &AppState, primary: &Service, log: &(dyn Fn(&str) + Sync)) -> Result<String> {
+    if database(primary)?.engine != Engine::Mysql {
+        return Ok(String::new());
+    }
+    let (mut done, mut left) = (vec![], vec![]);
+    for r in of(app, &primary.id)? {
+        // Its first copy runs meanwhile; a second load would run alongside it.
+        if copying_now(app, &r.id) {
+            left.push(format!("{} (its first copy may predate the restore)", r.name));
+            continue;
+        }
+        // Copying from here on, so `promote` refuses it. One promoted before (or deleted) is left
+        // alone: the load would overwrite its own data.
+        app.db.set_state(&state_key(&r.id), "copying")?;
+        let Some(r) = store::service(app, &r.id)?.filter(|r| r.spec.database.as_ref().and_then(|d| d.primary.as_deref()) == Some(primary.id.as_str())) else {
+            app.db.del_state(&state_key(&r.id))?;
+            continue;
+        };
+        log(&format!("Copying the restored data to {}…", r.name));
+        let result = async {
+            let c = runtime::running_replica(app, &r).await?;
+            // Without ALL, `attach` would find it pointed at the primary and only resume it; read-only
+            // would refuse the load (`attach` turns it on again). GLOBAL, so a restart before then
+            // brings it back read-only.
+            run(app, &c, &MYSQL.sql(&format!("-e '{RESEED_RESET}'"))).await.context("stopping replication")?;
+            attach(app, primary, &r).await
+        }
+        .await;
+        match &result {
+            Ok(()) => done.push(r.name.clone()),
+            Err(e) => {
+                left.push(format!("{} ({e:#})", r.name));
+                // The reset left it writable, and a load cut short leaves it half written.
+                if let Ok(c) = runtime::running_replica(app, &r).await {
+                    let _ = run(app, &c, &MYSQL.sql(&format!("-e '{}'", MYSQL.read_only))).await;
+                }
+            }
+        }
+        settle(app, &r.id, result).await;
+    }
+    let mut out = String::new();
+    if !done.is_empty() {
+        out += &format!(" Its replicas ({}) copied it again and follow it.", done.join(", "));
+    }
+    if !left.is_empty() {
+        out += &format!(" These replicas may not hold the restored data, so remove them and add them again: {}.", left.join("; "));
+    }
+    Ok(out)
+}
+
+const RESEED_RESET: &str = "STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;";
+
+/// Record whether a replica follows its primary now, tell when it doesn't, and publish its URL
+/// only while it does.
+async fn settle(app: &AppState, replica_id: &str, result: Result<()>) {
+    let Some(replica) = store::service(app, replica_id).ok().flatten() else {
+        let _ = app.db.del_state(&state_key(replica_id));
+        return;
+    };
+    let s = &replica;
     match result {
         Ok(()) => {
-            let _ = app.db.set_state(&state_key(&replica_id), "following");
-            if let Some(s) = &name {
-                tracing::info!("{}/{} follows its primary", s.project, s.name);
-                app.emit("service.status", Some(&s.project_id), Some(&s.id), serde_json::json!({ "event": "replica", "replica": "following" }));
-            }
+            let _ = app.db.set_state(&state_key(replica_id), "following");
+            tracing::info!("{}/{} follows its primary", s.project, s.name);
+            app.emit("service.status", Some(&s.project_id), Some(&s.id), serde_json::json!({ "event": "replica", "replica": "following" }));
         }
         Err(e) => {
-            let _ = app.db.set_state(&state_key(&replica_id), &format!("failed: {e:#}"));
-            if let Some(s) = &name {
-                tracing::warn!("{}/{} could not start following its primary: {e:#}", s.project, s.name);
-                crate::notify::event(&app, "deploy.failed", &format!("{}/{} is not replicating", s.project, s.name), &format!("{e:#}"), Some(s)).await;
-            }
+            let _ = app.db.set_state(&state_key(replica_id), &format!("failed: {e:#}"));
+            tracing::warn!("{}/{} could not start following its primary: {e:#}", s.project, s.name);
+            crate::notify::event(app, "deploy.failed", &format!("{}/{} is not replicating", s.project, s.name), &format!("{e:#}"), Some(s)).await;
         }
+    }
+    let primary = replica.spec.database.as_ref().and_then(|d| d.primary.as_deref()).and_then(|p| store::service(app, p).ok().flatten());
+    if let Some(p) = primary
+        && let Err(e) = publish_urls(app, &p)
+    {
+        tracing::warn!("publishing the replica URLs of {}/{}: {e:#}", p.project, p.name);
     }
 }
 
@@ -506,7 +576,12 @@ fn publish_urls(app: &App, primary: &Service) -> Result<()> {
     let db = database(primary)?;
     let eng = db.engine;
     let pw = password(app, primary, eng)?;
-    let mut replicas: Vec<Service> = of(app, &primary.id)?.into_iter().filter(|r| !state(app, &r.id).starts_with("failed")).collect();
+    // Only those that follow: one on its first copy or failed holds no data, or not the primary's.
+    // A re-seed keeps its URL until it settles; apps only read it when they deploy anyway.
+    let (mut replicas, other): (Vec<Service>, Vec<Service>) = of(app, &primary.id)?.into_iter().partition(|r| state(app, &r.id) == "following");
+    for r in &other {
+        store::set_project_var(app, &primary.project_id, &var_name(&r.name, "URL"), None)?;
+    }
     replicas.sort_by(|a, b| a.name.cmp(&b.name));
     for r in &replicas {
         store::set_project_var(app, &primary.project_id, &var_name(&r.name, "URL"), Some(&databases::url(eng, &r.name, &db.user, &pw, &db.database)))?;
@@ -719,5 +794,46 @@ mod tests {
         assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h localhost -uroot -N -e 'select @@log_bin'"#);
         assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h localhost -uroot -E -e 'SHOW SLAVE STATUS'"#);
         assert_eq!(maria.root(maria.dump, maria.position), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -h localhost -uroot --master-data=1"#);
+        // A re-seed's reset, as run live on mysql:9.7.4 before `attach` copied it again.
+        assert_eq!(
+            MYSQL.sql(&format!("-e '{RESEED_RESET}'")),
+            r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h localhost -uroot -e 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'"#
+        );
+    }
+
+    #[tokio::test]
+    async fn only_mysql_replicas_are_copied_again_after_a_restore() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        let rows = [
+            ("my", "my", r#"{"database": {"engine": "mysql"}}"#),
+            ("r", "my-replica-1", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("q", "my-replica-2", r#"{"database": {"engine": "mysql", "primary": "my"}}"#),
+            ("ma", "ma", r#"{"database": {"engine": "mariadb"}}"#),
+            ("m", "ma-replica-1", r#"{"database": {"engine": "mariadb", "primary": "ma"}}"#),
+        ];
+        for (id, name, spec) in rows {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?2, 'database', ?3, 0, 0)", params![id, name, spec]).unwrap();
+        }
+        app.db.set_state(&state_key("q"), "copying").unwrap();
+        let my = store::service(&app, "my").unwrap().unwrap();
+        publish_urls(&app, &my).unwrap();
+        let vars = |app: &App| store::project_vars(app, "p").unwrap().into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(vars(&app), ["MY_READ_URL", "MY_REPLICA_1_URL"], "one still copying is not published");
+        let ma = store::service(&app, "ma").unwrap().unwrap();
+        assert_eq!(reseed(&app, &ma, &|_| {}).await.unwrap(), "");
+        assert_eq!(app.db.get_state(&state_key("m")).unwrap(), None, "a MariaDB replica follows the restore itself");
+        let out = reseed(&app, &my, &|_| {}).await.unwrap();
+        // No container here, so the copy fails and says so.
+        assert!(state(&app, "r").starts_with("failed"), "{}", state(&app, "r"));
+        assert_eq!(state(&app, "q"), "copying", "a first copy under way is left alone");
+        assert!(out.contains("may not hold the restored data") && out.contains("my-replica-1 (") && out.contains("my-replica-2 (its first copy"), "{out}");
+        assert_eq!(vars(&app), Vec::<String>::new(), "a failed replica's URL goes");
+
+        settle(&app, "q", Ok(())).await;
+        assert_eq!(vars(&app), ["MY_READ_URL", "MY_REPLICA_2_URL"], "published once it follows");
+        app.db.set_state(&state_key("gone"), "copying").unwrap();
+        settle(&app, "gone", Ok(())).await;
+        assert_eq!(app.db.get_state(&state_key("gone")).unwrap(), None, "a deleted replica's state goes");
     }
 }

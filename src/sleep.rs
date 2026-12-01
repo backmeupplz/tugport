@@ -27,6 +27,18 @@ pub fn turn(service_id: &str) -> Turn {
     util::lock(&TURNS).entry(service_id.to_string()).or_default().clone()
 }
 
+/// Take the service's turn, saying so with `log` when it has to wait for it.
+pub async fn wait_for_turn(service_id: &str, log: &(dyn Fn(&str) + Sync)) -> Held {
+    let gate = turn(service_id);
+    match gate.clone().try_lock_owned() {
+        Ok(turn) => turn,
+        Err(_) => {
+            log("Waiting for another operation on the service to finish");
+            gate.lock_owned().await
+        }
+    }
+}
+
 pub fn is_asleep(app: &App, service_id: &str) -> bool {
     app.db.state::<String>(&format!("asleep:{service_id}")).is_some()
 }
@@ -188,7 +200,9 @@ async fn sleep_idle(app: AppState) -> Result<()> {
             continue;
         }
         let gate = turn(&s.id);
-        let mut deadline = gate.lock().await;
+        // Not for long: a restore or a rollout may hold the turn for a while, and every service
+        // waits for this one (the next sweep tries again).
+        let Ok(mut deadline) = tokio::time::timeout(Duration::from_secs(5), gate.lock()).await else { continue };
         // Started, stopped, deployed or woken while this waited for its turn.
         if crate::nodes::stopped(app, &s.id) || app.deployer.busy(&s.id) || idle() < limit {
             continue;
@@ -226,7 +240,7 @@ fn leftover(app: &App, service_id: &str, deadline: &Option<Instant>) -> bool {
 }
 
 /// Running, or crash-looping: Docker's restart policy brings it back until it is stopped.
-fn up(r: &runtime::Replica) -> bool {
+pub(crate) fn up(r: &runtime::Replica) -> bool {
     r.state == "running" || r.state == "restarting"
 }
 
@@ -422,13 +436,14 @@ mod tests {
 
     /// A stop-first rollout cancelled while it stops the old version keeps the turn until its
     /// cleanup waited for the stop and started the old version again: a start waiting meanwhile
-    /// finds it running.
+    /// finds it running. A replica it had not reached yet keeps running untouched.
     #[tokio::test]
     async fn a_cancelled_rollout_cleans_up_under_its_turn() {
-        let (app, id, actions, dir, hold) = asleep_app_held(free_port().await, 180, &["127.0.0.1"]).await;
+        let (app, id, actions, dir, hold) = asleep_app_held(free_port().await, 180, &["127.0.0.1", "127.0.0.1"]).await;
         app.db.del_state(&format!("asleep:{id}")).unwrap();
         app.db.set_state(&format!("live:{id}"), "d1").unwrap();
         runtime::start(&app, "local", "c0").await.unwrap();
+        runtime::start(&app, "local", "c1").await.unwrap();
         util::lock(&actions).clear();
         let s = store::service(&app, &id).unwrap().unwrap();
         let mut held = None;
@@ -454,7 +469,54 @@ mod tests {
         cleanup.await.unwrap();
         assert_eq!(starting.await.unwrap(), 0);
         assert_eq!(actions_of(&actions), ["stop c0", "stop c0", "start c0"]);
-        assert_eq!(runtime::replicas(&app, &id).await.unwrap().iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["running"]);
+        assert_eq!(runtime::replicas(&app, &id).await.unwrap().iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["running", "running"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A volume restore stops the service and starts it again under its turn: a start asked for
+    /// meanwhile waits until the restore is done.
+    #[tokio::test]
+    async fn a_restore_keeps_the_service_down_until_done() {
+        use axum::extract::{Path, State};
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        runtime::start(&app, "local", "c0").await.unwrap();
+        util::lock(&actions).clear();
+        let (done, restored) = tokio::sync::oneshot::channel::<()>();
+        let restoring = tokio::spawn({
+            let (app, id) = (app.clone(), id.clone());
+            async move { crate::backup::while_stopped(&app, &id, &|_| {}, async { restored.await.map_err(anyhow::Error::from) }).await }
+        });
+        first_action(&actions).await;
+        let starting = tokio::spawn(crate::api::deploys::start(State(app.clone()), owner(), Path(id.clone())));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(actions_of(&actions), ["stop c0"]);
+        done.send(()).unwrap();
+        restoring.await.unwrap().unwrap();
+        let _ = starting.await.unwrap().unwrap();
+        assert_eq!(actions_of(&actions), ["stop c0", "start c0", "start c0"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The autoscaler starts no replica while another operation holds the service's turn, nor
+    /// once a deploy is under way, and does not wait for either.
+    #[tokio::test]
+    async fn scaling_up_needs_the_turn() {
+        let (app, id, actions, dir) = asleep_app(free_port().await, 180, &["127.0.0.1"]).await;
+        app.db.del_state(&format!("asleep:{id}")).unwrap();
+        app.db.set_state(&format!("live:{id}"), "d1").unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('d1', ?1, 'live', 'push', 'web:1', 0)", [&id]).unwrap();
+        // The panel's own server, for the new replica to go to.
+        crate::nodes::load(&app).unwrap();
+        let s = store::service(&app, &id).unwrap().unwrap();
+        let held = turn(&id).lock_owned().await;
+        assert_eq!(crate::deploy::scale(&app, &s, 2).await.unwrap_err().to_string(), "another operation on the service is under way");
+        drop(held);
+        app.deployer.set_busy(&id, true);
+        assert_eq!(crate::deploy::scale(&app, &s, 2).await.unwrap_err().to_string(), "the service was stopped or deployed meanwhile");
+        assert_eq!(actions_of(&actions), Vec::<String>::new());
+        assert_eq!(app.db.state::<String>(&format!("scale:{id}")), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

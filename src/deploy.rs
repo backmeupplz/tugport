@@ -7,7 +7,7 @@ use crate::runtime::{self, Replica};
 use crate::secrets::Masker;
 use crate::store::{self, Service};
 use crate::util;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -350,15 +350,17 @@ fn summary(d: &Deploy) -> String {
     }
 }
 
+/// A stop-first rollout's hold on the service: its turn, and the old replicas it sent a stop.
+pub(crate) type Stopping = (crate::sleep::Held, Vec<String>);
+
 /// After a cancel: drop this deploy's containers unless it already took traffic. Under the
 /// rollout's turn if it had one, or the service's: a start or restart in between would start
 /// the old version next to the new one, or one that is about to go.
-pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<crate::sleep::Held>) {
-    // The rollout's turn means it may have begun stopping the old version: a cancel restarts it.
-    let stopping = turn.is_some();
-    let _turn = match turn {
-        Some(turn) => turn,
-        None => crate::sleep::turn(&s.id).lock_owned().await,
+pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<Stopping>) {
+    // What the rollout sent a stop is started again; the rest of the old version is left alone.
+    let (_turn, sent) = match turn {
+        Some(stopping) => stopping,
+        None => (crate::sleep::turn(&s.id).lock_owned().await, vec![]),
     };
     let live = runtime::live_deploy(app, &s.id);
     let went_live = live.as_deref() == Some(deploy_id);
@@ -369,7 +371,7 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
         } else if !went_live && live.as_deref() == Some(r.deploy.as_str()) && !crate::nodes::stopped(app, &s.id) {
             // A stop-first rollout cancelled after stopping the live version: start it again. Docker
             // finishes a stop whose call was dropped, and shows the container running until then.
-            if stopping {
+            if sent.contains(&r.id) {
                 let _ = runtime::stop(app, &r.node, &r.id, 30).await;
             } else if r.state == "running" {
                 continue;
@@ -379,7 +381,7 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
     }
 }
 
-async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<crate::sleep::Held>) -> Result<()> {
+async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<Stopping>) -> Result<()> {
     if s.kind == "compose" {
         return crate::compose::deploy(app, s, d, log).await;
     }
@@ -418,7 +420,7 @@ fn containers(n: usize) -> String {
 }
 
 /// Replace the running replicas with `image`. A stop-first rollout puts the service's turn in `turn`.
-async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log: &DeployLog, turn: &mut Option<crate::sleep::Held>) -> Result<()> {
+async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log: &DeployLog, turn: &mut Option<Stopping>) -> Result<()> {
     let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
     let mut old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
@@ -446,10 +448,15 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
     // (node, container id, container name)
     let mut created: Vec<(String, String, String)> = vec![];
     let result: Result<()> = async {
-        for (i, node) in (1..).zip(&nodes) {
-            let id = runtime::create_replica(app, node, s, deploy_id, i, image, &img, &network, i == 1).await?;
-            created.push((node.id.clone(), id.clone(), runtime::container_name(s, deploy_id, i)));
-            runtime::start(app, &node.id, &id).await?;
+        {
+            // A start-first rollout starts its containers under the service's turn too (not through
+            // the health checks): not on a volume being restored, nor in the middle of a stop.
+            let _starting = if turn.is_none() { Some(crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await) } else { None };
+            for (i, node) in (1..).zip(&nodes) {
+                let id = runtime::create_replica(app, node, s, deploy_id, i, image, &img, &network, i == 1).await?;
+                created.push((node.id.clone(), id.clone(), runtime::container_name(s, deploy_id, i)));
+                runtime::start(app, &node.id, &id).await?;
+            }
         }
         log.line(&format!("Started {}; checking health", containers(created.len())));
         for (node, id, _) in &created {
@@ -524,19 +531,13 @@ async fn rollout(app: &AppState, s: &Service, deploy_id: &str, image: &str, log:
 
 /// Stop the old version (every replica but `deploy_id`'s) for a stop-first rollout, under the
 /// service's turn, which goes in `held` as soon as it is taken (for the rollout to hold until it
-/// ends, and a cancel until its cleanup is done), and return the old version as it was listed
+/// ends, and a cancel until its cleanup is done) with each replica sent a stop, and return the old version as it was listed
 /// under the turn. A start, restart, wake-up or health-watcher restart under way
 /// finishes first, and one that comes later acts on what is live by then. Nothing that holds a
 /// turn waits for a deploy.
-pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync), held: &mut Option<crate::sleep::Held>) -> Result<Vec<Replica>> {
-    let gate = crate::sleep::turn(&s.id);
-    *held = Some(match gate.clone().try_lock_owned() {
-        Ok(turn) => turn,
-        Err(_) => {
-            log("Waiting for another operation on the service to finish");
-            gate.lock_owned().await
-        }
-    });
+pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn Fn(&str) + Sync), held: &mut Option<Stopping>) -> Result<Vec<Replica>> {
+    let turn = crate::sleep::wait_for_turn(&s.id, log).await;
+    let sent = &mut held.insert((turn, vec![])).1;
     let old: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy != deploy_id).collect();
     if !old.is_empty() {
         log(&format!("Stopping the old version ({})", containers(old.len())));
@@ -545,6 +546,7 @@ pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn
     // new one: `stop` kills what it could not stop, and if the old version still runs, the new
     // one fails to start or to become healthy and the old one keeps serving.
     for r in &old {
+        sent.push(r.id.clone());
         if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
             log(&format!("Warning: could not stop {}: {e:#}", r.name));
         }
@@ -581,15 +583,33 @@ pub async fn scale(app: &AppState, s: &Service, want: u32) -> Result<()> {
     let image = get(app, &live)?.and_then(|d| d.image).ok_or_else(|| anyhow!("the live version has no image"))?;
     let mut reps: Vec<Replica> = runtime::replicas(app, &s.id).await?.into_iter().filter(|r| r.deploy == live).collect();
     let n = reps.len() as u32;
+    // Starting more is under the service's turn, like every start: a stop-first rollout, a restore
+    // or a stop under way would otherwise find a replica started next to what it does. Never waited
+    // for: the autoscaler looks at every service in turn, and looks again soon. The image travels
+    // before, which can take minutes.
+    let gate = crate::sleep::turn(&s.id);
+    let mut targets = vec![];
+    let _turn = if want > n {
+        let existing: Vec<String> = reps.iter().map(|r| r.node.clone()).collect();
+        targets = crate::nodes::place(app, s, want - n, &existing).await?;
+        for node in &targets {
+            crate::nodes::ship_image(app, node, s, &image, &|_| {}).await?;
+        }
+        let Ok(turn) = gate.try_lock() else { bail!("another operation on the service is under way") };
+        if crate::nodes::stopped(app, &s.id) || app.deployer.busy(&s.id) || runtime::live_deploy(app, &s.id).as_deref() != Some(live.as_str()) {
+            bail!("the service was stopped or deployed meanwhile");
+        }
+        Some(turn)
+    } else {
+        None
+    };
     app.db.set_state(&format!("scale:{}", s.id), &want.to_string())?;
     if want > n {
         let network = runtime::ensure_network(app, &s.project).await?;
         let img = runtime::image_info(app, &image).await?;
-        let existing: Vec<String> = reps.iter().map(|r| r.node.clone()).collect();
         let mut next = reps.iter().map(|r| r.replica).max().unwrap_or(0);
-        for node in crate::nodes::place(app, s, want - n, &existing).await? {
+        for node in targets {
             next += 1;
-            crate::nodes::ship_image(app, &node, s, &image, &|_| {}).await?;
             runtime::start_healthy(app, &node, s, &live, next, &image, &img, &network, health_timeout(s)).await.context("a new replica did not become healthy")?;
         }
         crate::proxy::reload(app);

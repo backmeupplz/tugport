@@ -68,8 +68,14 @@ pub fn managed() -> HashMap<String, Vec<String>> {
 
 /// Labels that tie a container to its service, deploy and server.
 pub fn labels(s: &Service, deploy_id: &str, node: &str) -> [(&'static str, String); 5] {
-    [(L_MANAGED, "true".into()), (L_PROJECT, s.project_id.clone()), (L_SERVICE, s.id.clone()), (L_DEPLOY, deploy_id.into()), (L_NODE, node.into())]
+    // A test restore's copy of a database is labelled as no service: nothing (a rollout, the
+    // proxy, a restore) takes it for one of the database's replicas.
+    let service = if deploy_id == RESTORE_TEST { format!("{}-{RESTORE_TEST}", s.id) } else { s.id.clone() };
+    [(L_MANAGED, "true".into()), (L_PROJECT, s.project_id.clone()), (L_SERVICE, service), (L_DEPLOY, deploy_id.into()), (L_NODE, node.into())]
 }
+
+/// The deploy id of a database's temporary copy for a test restore.
+pub const RESTORE_TEST: &str = "restoretest";
 
 /// Log rotation of every container Tugport runs.
 pub const LOG_LIMITS: [(&str, &str); 2] = [("max-size", "10m"), ("max-file", "3")];

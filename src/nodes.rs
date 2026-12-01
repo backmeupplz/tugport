@@ -873,6 +873,14 @@ pub(crate) async fn start_again(app: &App, service_id: &str, ids: &[String]) -> 
     }
     let gate = crate::sleep::turn(service_id);
     let _turn = gate.lock().await;
+    start_again_in_turn(app, service_id, ids).await
+}
+
+/// `start_again` for a caller holding the service's turn.
+pub(crate) async fn start_again_in_turn(app: &App, service_id: &str, ids: &[String]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
     let (live, stopped) = (runtime::live_deploy(app, service_id), stopped(app, service_id));
     let reps = match runtime::replicas(app, service_id).await {
         Ok(reps) => reps,

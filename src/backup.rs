@@ -273,6 +273,11 @@ fn summary(v: &Value) -> (Option<String>, Option<i64>) {
     (v["snapshot_id"].as_str().map(String::from), size)
 }
 
+/// Whether a test restore is running (one may have a database copy up).
+pub fn test_restore_under_way(app: &App) -> bool {
+    app.db.rows("SELECT 1 FROM backup_runs WHERE status = 'running' AND kind = 'test-restore' LIMIT 1", [], |_| Ok(())).map_or(true, |r| !r.is_empty())
+}
+
 /// Runs left mid-way by a crash or restart: mark them failed.
 pub fn recover_interrupted(app: &App) -> Result<()> {
     app.db.exec("UPDATE backup_runs SET status = 'failed', error = 'Tugport restarted during this run', finished_at = ?1 WHERE status = 'running'", [util::now()])?;
@@ -650,13 +655,14 @@ async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String,
     copy.spec.ports.clear();
     copy.spec.aliases.clear();
     copy.spec.networks.clear();
+    copy.spec.host_network = false;
     let crate::model::Source::Image { image } = &s.spec.source else { bail!("databases run from an image") };
     let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
-    let name = runtime::container_name(&copy, "restoretest", 1);
+    let name = runtime::container_name(&copy, runtime::RESTORE_TEST, 1);
     let node = crate::nodes::home(app, s)?;
     crate::nodes::ship_image(app, &node, s, image, &|_| {}).await?;
-    let id = runtime::create_replica(app, &node, &copy, "restoretest", 1, image, &img, &network, false).await?;
+    let id = runtime::create_replica(app, &node, &copy, runtime::RESTORE_TEST, 1, image, &img, &network, false).await?;
     let started = async {
         runtime::start(app, &node.id, &id).await?;
         runtime::wait_healthy(app, &copy, &node.id, &id, &network, Duration::from_secs(120), img.has_healthcheck, &|_| {}).await.context("the temporary database did not start")
@@ -721,37 +727,49 @@ async fn restore_volume(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, lo
     let (host, path, what) = job_data(app, j)?;
     // Before anything stops, so the service keeps running while S3 thaws the data.
     thaw(crate::nodes::docker_cli(app, &volume_node(app, j))?, repo, snapshot, &path, false, log).await?;
-    let users: Vec<runtime::Replica> = match &j.service_id {
-        Some(sid) => runtime::replicas(app, sid).await?.into_iter().filter(|r| r.state == "running").collect(),
-        None => vec![],
-    };
-    // Whatever was stopped starts again, also when stopping another one or the restore fails.
-    let mut stopped = vec![];
-    let res = async {
-        for r in &users {
-            log.line(&format!("Stopping {}…", r.name));
-            runtime::stop(app, &r.node, &r.id, 30).await?;
-            stopped.push(r);
-        }
+    let restore = async {
         let mount = format!("{host}:{path}");
         let cli = crate::nodes::docker_cli(app, &volume_node(app, j))?;
         log.line(&format!("Restoring {what}…"));
         log.run(restic_on(cli, repo, &[mount], &["restore", "--json", snapshot, "--target", "/", "--include", &path])).await
+    };
+    match &j.service_id {
+        Some(sid) => while_stopped(app, sid, &|l| log.line(l), restore).await?,
+        None => restore.await?,
+    };
+    Ok(format!("Restored {what}."))
+}
+
+/// Run `work` with the service's running containers stopped, and start them again afterwards,
+/// also when stopping one or `work` fails. All under the service's turn, so nothing starts it on
+/// the data meanwhile: a start, restart, wake-up or stop-first rollout waits until it is done (for
+/// as long as a restore takes), the health watcher and the autoscaler leave it alone.
+pub(crate) async fn while_stopped<T>(app: &App, sid: &str, log: &(dyn Fn(&str) + Sync), work: impl Future<Output = Result<T>>) -> Result<T> {
+    let _turn = crate::sleep::wait_for_turn(sid, log).await;
+    // Crash-looping ones too: Docker brings them back until they are stopped.
+    let users: Vec<runtime::Replica> = runtime::replicas(app, sid).await?.into_iter().filter(crate::sleep::up).collect();
+    let mut stopped = vec![];
+    let res = async {
+        for r in &users {
+            log(&format!("Stopping {}…", r.name));
+            runtime::stop(app, &r.node, &r.id, 30).await?;
+            stopped.push(r);
+        }
+        work.await
     }
     .await;
-    if let (Some(sid), false) = (&j.service_id, stopped.is_empty()) {
-        log.line(&format!("Starting {} again…", stopped.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")));
-        // Not while a stop-first rollout has the old version down, nor once it replaced it.
+    if !stopped.is_empty() {
+        log(&format!("Starting {} again…", stopped.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")));
+        // Not once a start-first rollout replaced them, nor when the service was stopped meanwhile.
         let ids: Vec<String> = stopped.iter().map(|r| r.id.clone()).collect();
-        let down = ids.len() - crate::nodes::start_again(app, sid, &ids).await;
+        let down = ids.len() - crate::nodes::start_again_in_turn(app, sid, &ids).await;
         if down > 0 {
-            log.line(&format!("{down} of them stayed down: the service was stopped or deployed meanwhile, or they did not start"));
+            log(&format!("{down} of them stayed down: the service was stopped or deployed meanwhile, or they did not start"));
         }
     }
-    // Restarted containers may have new addresses, also when the restore failed.
+    // Restarted containers may have new addresses, also when the work failed.
     crate::proxy::reload(app);
-    res?;
-    Ok(format!("Restored {what}."))
+    res
 }
 
 async fn restore_state(app: &App, repo: &Repo, snapshot: &str, log: &RunLog) -> Result<String> {
@@ -862,6 +880,13 @@ mod tests {
         assert_eq!(log.run(cmd).await.unwrap().unwrap()["snapshot_id"], "def");
         drop(log);
         assert!(progress("r1").is_none());
+        // Only a running test restore keeps a leftover database copy from cleanup.
+        assert!(!test_restore_under_way(&app));
+        app.db.exec("PRAGMA foreign_keys = OFF", []).unwrap();
+        app.db.exec("INSERT INTO backup_runs (id, job_id, kind, status, started_at) VALUES ('b1', 'j', 'backup', 'running', 0)", []).unwrap();
+        assert!(!test_restore_under_way(&app));
+        app.db.exec("INSERT INTO backup_runs (id, job_id, kind, status, started_at) VALUES ('t1', 'j', 'test-restore', 'running', 0)", []).unwrap();
+        assert!(test_restore_under_way(&app));
         let _ = std::fs::remove_dir_all(dir);
     }
 

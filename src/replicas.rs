@@ -121,8 +121,10 @@ impl Binlog {
     /// `program` (the client or the dump tool) as root on this container's own server. Without a
     /// host, a mounted option file's `host=` would send it elsewhere: the seeding load could
     /// replay the dump into the live primary. Same limits as the backup presets' `-h localhost`.
+    /// The password goes on the command line, the only place an option file's `password=` can't
+    /// override (`MYSQL_PWD` loses to it). Without the variable, the option files may know it.
     fn root(&self, program: &str, args: &str) -> String {
-        format!("MYSQL_PWD=\"${}\" {program} -h localhost -uroot {args}", self.root_pw)
+        format!("{program} -h localhost -uroot ${{{0}:+\"--password=${0}\"}} {args}", self.root_pw)
     }
 
     fn sql(&self, args: &str) -> String {
@@ -194,7 +196,8 @@ async fn prepare_primary(app: &AppState, p: &Service, eng: Engine) -> Result<()>
         Engine::Redis => {}
         Engine::Mysql | Engine::Mariadb => {
             let on = run(app, &c, &Binlog::of(eng).sql("-N -e 'select @@log_bin'")).await?;
-            if on.trim() == "1" {
+            // MySQL's warning about a password on the command line shares the output.
+            if on.lines().any(|l| l.trim() == "1") {
                 return Ok(());
             }
             if eng == Engine::Mysql {
@@ -791,13 +794,13 @@ mod tests {
     #[test]
     fn binlog_scripts() {
         let (my, maria) = (Binlog::of(Engine::Mysql), Binlog::of(Engine::Mariadb));
-        assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h localhost -uroot -N -e 'select @@log_bin'"#);
-        assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -h localhost -uroot -E -e 'SHOW SLAVE STATUS'"#);
-        assert_eq!(maria.root(maria.dump, maria.position), r#"MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb-dump -h localhost -uroot --master-data=1"#);
+        assert_eq!(my.sql("-N -e 'select @@log_bin'"), r#"mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -N -e 'select @@log_bin'"#);
+        assert_eq!(maria.sql(&format!("-E -e '{}'", maria.status)), r#"mariadb -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} -E -e 'SHOW SLAVE STATUS'"#);
+        assert_eq!(maria.root(maria.dump, maria.position), r#"mariadb-dump -h localhost -uroot ${MARIADB_ROOT_PASSWORD:+"--password=$MARIADB_ROOT_PASSWORD"} --master-data=1"#);
         // A re-seed's reset, as run live on mysql:9.7.4 before `attach` copied it again.
         assert_eq!(
             MYSQL.sql(&format!("-e '{RESEED_RESET}'")),
-            r#"MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h localhost -uroot -e 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'"#
+            r#"mysql -h localhost -uroot ${MYSQL_ROOT_PASSWORD:+"--password=$MYSQL_ROOT_PASSWORD"} -e 'STOP REPLICA; RESET REPLICA ALL; SET GLOBAL super_read_only = OFF; SET GLOBAL read_only = OFF;'"#
         );
     }
 

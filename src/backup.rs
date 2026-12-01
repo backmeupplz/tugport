@@ -256,7 +256,9 @@ pub async fn pipe(mut producer: Command, mut consumer: Command, line: &(dyn Fn(&
     let (p_out, c_status, copied) = tokio::join!(p.wait_with_output(), read, copy);
     let (p_out, c_status) = (p_out?, c_status?);
     // A consumer that quits first kills a quiet producer with SIGPIPE: the consumer says why.
-    if !p_out.status.success() && (c_status.success() || !p_out.stderr.is_empty()) {
+    // mysqldump always warns about its command-line password, which says nothing.
+    let said = String::from_utf8_lossy(&p_out.stderr).lines().any(|l| !l.trim().is_empty() && !l.contains("[Warning]"));
+    if !p_out.status.success() && (c_status.success() || said) {
         bail!("the dump failed: {}", String::from_utf8_lossy(&p_out.stderr).trim());
     }
     if !c_status.success() {
@@ -1079,6 +1081,9 @@ mod tests {
             c
         };
         let e = pipe(sh("yes"), sh("head -c 1 >/dev/null; echo 'ERROR 3546: overlap' >&2; exit 1"), &|_, _| {}).await.unwrap_err();
+        assert!(format!("{e:#}").contains("ERROR 3546"), "{e:#}");
+        let warned = "echo 'mysqldump: [Warning] Using a password on the command line interface can be insecure.' >&2; yes";
+        let e = pipe(sh(warned), sh("head -c 1 >/dev/null; echo 'ERROR 3546: overlap' >&2; exit 1"), &|_, _| {}).await.unwrap_err();
         assert!(format!("{e:#}").contains("ERROR 3546"), "{e:#}");
     }
 }

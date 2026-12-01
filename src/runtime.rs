@@ -181,10 +181,16 @@ pub fn live_deploy(app: &App, service_id: &str) -> Option<String> {
 }
 
 /// Replicas of the live deploy (all of them before the first deploy, and every container of a
-/// Compose stack): what serves the service right now.
+/// Compose stack but a cancelled deploy's, which a failed `up` does not leave): what serves the
+/// service right now.
 pub async fn current(app: &App, s: &Service) -> Result<Vec<Replica>> {
     let live = live_deploy(app, &s.id);
-    Ok(replicas(app, &s.id).await?.into_iter().filter(|r| s.kind == "compose" || live.as_deref().is_none_or(|l| r.deploy == l)).collect())
+    let cancelled = |d: &str| live.as_deref() != Some(d) && crate::deploy::get(app, d).ok().flatten().is_some_and(|d| d.status == "cancelled");
+    Ok(replicas(app, &s.id)
+        .await?
+        .into_iter()
+        .filter(|r| if s.kind == "compose" { !cancelled(&r.deploy) } else { live.as_deref().is_none_or(|l| r.deploy == l) })
+        .collect())
 }
 
 /// One running replica of the live deploy, for commands that need the service up.

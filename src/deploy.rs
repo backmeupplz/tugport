@@ -326,8 +326,10 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
         }
         Err(e) if cancelled => {
             log.line("Cancelled.");
-            cleanup_after_cancel(app, &s, deploy_id, turn).await;
+            // Cancelled before the cleanup lets go of the turn: `current` then never returns a
+            // create that lands after it.
             transition(app, &s, deploy_id, "cancelled", None);
+            cleanup_after_cancel(app, &s, deploy_id, turn).await;
             crate::git::report(app, &s, &d, "failure", "Cancelled").await;
             tracing::debug!("deploy {deploy_id} cancelled: {e}");
         }
@@ -362,6 +364,8 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
     // The rest of the old version is left alone, down or not: a Compose stack's one-shot service
     // that exited on purpose must not run again. A Compose deploy sends no stops of its own (what
     // `up` stops it recreates, and a cancel mid-`up` leaves those services down).
+    // A Compose stack's turn is taken right before `up`, so a cancel without one created nothing.
+    let compose_up = s.kind == "compose" && turn.is_some();
     let (_turn, sent) = match turn {
         Some(stopping) => stopping,
         None => (crate::sleep::turn(&s.id).lock_owned().await, vec![]),
@@ -379,7 +383,21 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
             let _ = runtime::start(app, &r.node, &r.id).await;
         }
     }
+    if compose_up && !went_live {
+        // Docker finishes the creates the killed `docker compose` had sent, a few ms after the
+        // listing above. ponytail: a create still unfinished after ~2 s stays, but `current`
+        // never starts it and the next `up` removes it.
+        for _ in 0..4 {
+            tokio::time::sleep(SETTLE).await;
+            for r in runtime::replicas(app, &s.id).await.unwrap_or_default().into_iter().filter(|r| r.deploy == deploy_id) {
+                let _ = runtime::stop_and_remove(app, &r, 10).await;
+            }
+        }
+    }
 }
+
+/// How long a Compose cancel's cleanup waits between its sweeps for late creates.
+const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
 
 async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn: &mut Option<Stopping>) -> Result<()> {
     if s.kind == "compose" {
@@ -755,5 +773,69 @@ mod tests {
         assert_eq!(status("cut"), "failed");
         assert_eq!(status("older"), "superseded");
         assert!(util::lock(&app.deployer.queues).contains_key("s"), "the newest queued deploy starts");
+    }
+
+    /// A Compose cancel mid-`up` removes the containers Docker finishes creating after its first
+    /// listing, and `current` never returns a cancelled deploy's container, live ones it does.
+    #[tokio::test]
+    async fn a_compose_cancel_removes_creates_that_land_after_it_listed() {
+        use axum::http::{Method, Uri};
+        use std::sync::{Arc, Mutex};
+        let container = |id: &str, deploy: &str, state: &str| {
+            serde_json::json!({ "Id": id, "Names": [format!("/{id}")], "State": state, "Created": 0,
+                "Labels": { "tugport.managed": "true", "tugport.service": "s", "tugport.deploy": deploy, "com.docker.compose.service": "web" } })
+        };
+        // The live stack's container, and one a cancelled deploy left earlier.
+        let listed = Arc::new(Mutex::new(vec![container("old", "d1", "running"), container("gone", "d0", "created")]));
+        let late = Arc::new(Mutex::new(Some(container("late", "d2", "created"))));
+        let removed = Arc::new(Mutex::new(vec![]));
+        let (l, la, rm) = (listed.clone(), late.clone(), removed.clone());
+        let api = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let (l, la, rm) = (l.clone(), la.clone(), rm.clone());
+            async move {
+                let id = uri.path().trim_end_matches("/stop").rsplit('/').next().unwrap_or_default().to_string();
+                if method == Method::DELETE {
+                    util::lock(&l).retain(|c| c["Id"] != id.as_str());
+                    util::lock(&rm).push(id);
+                } else if method == Method::GET {
+                    let now = util::lock(&l).clone();
+                    // Docker finishes the in-flight create right after the first listing.
+                    if let Some(c) = util::lock(&la).take() {
+                        util::lock(&l).push(c);
+                    }
+                    return axum::Json(now).into_response();
+                }
+                axum::http::StatusCode::NO_CONTENT.into_response()
+            }
+        });
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
+        std::fs::create_dir_all(&paths.data).unwrap();
+        let db = crate::db::Db::open(&paths.db()).unwrap();
+        let docker = bollard::Docker::connect_with_http(&format!("http://{addr}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+        let app = crate::app::App::new(paths, db, crate::crypto::Keyring::new(&[7; 32]), docker, crate::logs::SelfLog::new(dir.join("self")), 1).unwrap();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'compose', '{}', 0, 0)", []).unwrap();
+        for (id, status) in [("d0", "cancelled"), ("d1", "live"), ("d2", "deploying")] {
+            app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, created_at) VALUES (?1, 's', ?2, 'push', 0)", params![id, status]).unwrap();
+        }
+        runtime::set_live_deploy(&app, "s", "d1").unwrap();
+        let s = store::service(&app, "s").unwrap().unwrap();
+        let ids = |r: Vec<Replica>| r.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(runtime::current(&app, &s).await.unwrap()), ["old"]);
+        assert_eq!(ids(runtime::current(&app, &s).await.unwrap()), ["old", "late"], "a running deploy's containers count");
+        util::lock(&late).replace(container("late2", "d2", "created"));
+        // A cancel before `up` (no turn yet) sends no creates and sweeps nothing late.
+        cleanup_after_cancel(&app, &s, "d2", None).await;
+        assert_eq!(*util::lock(&removed), ["late"]);
+        util::lock(&late).replace(container("late3", "d2", "created"));
+        cleanup_after_cancel(&app, &s, "d2", Some((crate::sleep::turn("s").lock_owned().await, vec![]))).await;
+        assert_eq!(*util::lock(&removed), ["late", "late2", "late3"]);
+        assert_eq!(ids(runtime::replicas(&app, "s").await.unwrap()), ["old", "gone"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

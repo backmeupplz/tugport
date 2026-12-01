@@ -649,13 +649,7 @@ async fn restore_database(app: &AppState, j: &Job, repo: &Repo, snapshot: &str, 
 /// A temporary copy of a database service (same image and credentials, empty data) on
 /// the database's server. It gets its own DNS name so nothing can mistake it for the real one.
 async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String, String, String)> {
-    let mut copy = s.clone();
-    copy.name = format!("{}-restoretest", s.name);
-    copy.spec.mounts.retain(|m| !matches!(m, crate::model::Mount::Volume { .. }));
-    copy.spec.ports.clear();
-    copy.spec.aliases.clear();
-    copy.spec.networks.clear();
-    copy.spec.host_network = false;
+    let copy = scratch_copy(s);
     let crate::model::Source::Image { image } = &s.spec.source else { bail!("databases run from an image") };
     let network = runtime::ensure_network(app, &s.project).await?;
     let img = runtime::image_info(app, image).await?;
@@ -673,6 +667,24 @@ async fn scratch_database(app: &AppState, s: &store::Service) -> Result<(String,
         return Err(e);
     }
     Ok((node.id.clone(), id, name))
+}
+
+/// The temporary copy's service: it mounts no volume or folder of the server (either could hand it
+/// the real database's data directory; its config files still come from the service's stored ones),
+/// and it gets neither the host's network, privileges nor the Docker socket.
+fn scratch_copy(s: &store::Service) -> store::Service {
+    let mut copy = s.clone();
+    copy.name = format!("{}-restoretest", s.name);
+    copy.spec.mounts.retain(|m| matches!(m, Mount::File { .. }));
+    copy.spec.ports.clear();
+    copy.spec.aliases.clear();
+    copy.spec.networks.clear();
+    // On the host's network the copy's own server could not take its port, and a client in it
+    // would load the dump into the real database.
+    copy.spec.host_network = false;
+    copy.spec.privileged = false;
+    copy.spec.docker_socket = false;
+    copy
 }
 
 /// A job's volume, refused when it is not a plain volume name: in `docker run -v` a path would
@@ -828,6 +840,21 @@ pub fn valid_schedule(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test restore's copy never mounts the database's data, whether a volume or a server folder.
+    #[test]
+    fn scratch_copy_mounts_no_data() {
+        let spec = r#"{"source":{"type":"image","image":"postgres:17"},"host_network":true,"privileged":true,"docker_socket":true,"mounts":[
+            {"type":"volume","name":"pg","target":"/var/lib/postgresql/data"},
+            {"type":"bind","source":"/srv/pg","target":"/var/lib/postgresql/data"},
+            {"type":"file","target":"/etc/postgresql/postgresql.conf"}]}"#;
+        let s = store::Service { kind: "database".into(), spec: serde_json::from_str(spec).unwrap(), id: "s".into(), project_id: "p".into(), project: "shop".into(), name: "db".into(), created_at: 0, updated_at: 0 };
+        assert_eq!((s.spec.mounts.len(), s.spec.host_network, s.spec.privileged, s.spec.docker_socket), (3, true, true, true));
+        let copy = scratch_copy(&s);
+        assert_eq!(copy.name, "db-restoretest");
+        assert_eq!(copy.spec.mounts.iter().map(Mount::target).collect::<Vec<_>>(), ["/etc/postgresql/postgresql.conf"]);
+        assert!(!copy.spec.host_network && !copy.spec.privileged && !copy.spec.docker_socket);
+    }
 
     #[test]
     fn reads_restic_summary() {

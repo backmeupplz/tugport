@@ -329,7 +329,7 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
             // Cancelled before the cleanup lets go of the turn: `current` then never returns a
             // create that lands after it.
             transition(app, &s, deploy_id, "cancelled", None);
-            cleanup_after_cancel(app, &s, deploy_id, turn).await;
+            cleanup_after_cancel(app, &s, deploy_id, turn, &|l| log.line(l)).await;
             crate::git::report(app, &s, &d, "failure", "Cancelled").await;
             tracing::debug!("deploy {deploy_id} cancelled: {e}");
         }
@@ -340,6 +340,9 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
             crate::git::report(app, &s, &d, "failure", "Deploy failed").await;
             crate::notify::event(app, "deploy.failed", &format!("{}/{} failed to deploy", s.project, s.name), &msg, Some(&s)).await;
         }
+    }
+    if s.kind == "compose" {
+        crate::compose::drop_kept_images(app, &s).await;
     }
 }
 
@@ -353,17 +356,16 @@ fn summary(d: &Deploy) -> String {
 }
 
 /// A stop-first rollout's or Compose stack's hold on the service: its turn, and the old replicas
-/// that were up when it sent them a stop.
-pub(crate) type Stopping = (crate::sleep::Held, Vec<String>);
+/// that were up when it sent them a stop (or ran `up`, which stops what it recreates).
+pub(crate) type Stopping = (crate::sleep::Held, Vec<Replica>);
 
 /// After a cancel: drop this deploy's containers unless it already took traffic, and start again
 /// only what the deploy stopped while it was up. Under the rollout's turn if it had one, or the
 /// service's: a start or restart in between would start the old version next to the new one, or
 /// one that is about to go.
-pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<Stopping>) {
+pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str, turn: Option<Stopping>, log: &(dyn Fn(&str) + Sync)) {
     // The rest of the old version is left alone, down or not: a Compose stack's one-shot service
-    // that exited on purpose must not run again. A Compose deploy sends no stops of its own (what
-    // `up` stops it recreates, and a cancel mid-`up` leaves those services down).
+    // that exited on purpose must not run again.
     // A Compose stack's turn is taken right before `up`, so a cancel without one created nothing.
     let compose_up = s.kind == "compose" && turn.is_some();
     let (_turn, sent) = match turn {
@@ -372,15 +374,31 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
     };
     let live = runtime::live_deploy(app, &s.id);
     let went_live = live.as_deref() == Some(deploy_id);
-    for r in runtime::replicas(app, &s.id).await.unwrap_or_default() {
+    let reps = runtime::replicas(app, &s.id).await.unwrap_or_default();
+    let start_again = |r: &Replica| {
+        !went_live
+            && sent.iter().any(|x| x.id == r.id)
+            && !crate::nodes::stopped(app, &s.id)
+            && if s.kind == "compose" {
+                // `up` creates a service's new container before it stops the old one: a service it
+                // had not reached keeps running untouched. What ran before `up` runs again, a failed
+                // deploy's leftovers too.
+                reps.iter().any(|n| n.deploy == deploy_id && n.compose_service == r.compose_service)
+            } else {
+                live.as_deref() == Some(r.deploy.as_str())
+            }
+    };
+    let mut restarted = vec![];
+    for r in &reps {
         // A deploy that went live keeps its containers; one that never took traffic loses them.
         if went_live != (r.deploy == deploy_id) {
-            let _ = runtime::stop_and_remove(app, &r, 10).await;
-        } else if !went_live && sent.contains(&r.id) && live.as_deref() == Some(r.deploy.as_str()) && !crate::nodes::stopped(app, &s.id) {
-            // A stop-first rollout cancelled after stopping the live version: start it again. Docker
-            // finishes a stop whose call was dropped, and shows the container running until then.
+            let _ = runtime::stop_and_remove(app, r, 10).await;
+        } else if start_again(r) {
+            // Cancelled after stopping what ran: start it again. Docker finishes a stop whose call
+            // was dropped, and shows the container running until then.
             let _ = runtime::stop(app, &r.node, &r.id, 30).await;
             let _ = runtime::start(app, &r.node, &r.id).await;
+            restarted.extend(r.compose_service.clone());
         }
     }
     if compose_up && !went_live {
@@ -393,6 +411,10 @@ pub(crate) async fn cleanup_after_cancel(app: &App, s: &Service, deploy_id: &str
                 let _ = runtime::stop_and_remove(app, &r, 10).await;
             }
         }
+    }
+    // `up` removed the old container of each service it recreated.
+    if compose_up && !went_live && !sent.is_empty() && !crate::nodes::stopped(app, &s.id) {
+        crate::compose::restore(app, s, &sent, &restarted, log).await;
     }
 }
 
@@ -576,7 +598,7 @@ pub(crate) async fn stop_old(app: &App, s: &Service, deploy_id: &str, log: &(dyn
     for r in &old {
         // Only what runs is started again after a cancel; the stop is a no-op for the rest.
         if crate::sleep::up(r) {
-            sent.push(r.id.clone());
+            sent.push(r.clone());
         }
         if let Err(e) = runtime::stop(app, &r.node, &r.id, 30).await {
             log(&format!("Warning: could not stop {}: {e:#}", r.name));
@@ -776,25 +798,30 @@ mod tests {
     }
 
     /// A Compose cancel mid-`up` removes the containers Docker finishes creating after its first
-    /// listing, and `current` never returns a cancelled deploy's container, live ones it does.
+    /// listing, and `current` never returns a cancelled deploy's container, live ones it does. It
+    /// starts again what `up` had reached, and only then restores what is gone.
     #[tokio::test]
     async fn a_compose_cancel_removes_creates_that_land_after_it_listed() {
         use axum::http::{Method, Uri};
         use std::sync::{Arc, Mutex};
-        let container = |id: &str, deploy: &str, state: &str| {
+        let of = |id: &str, deploy: &str, state: &str, svc: &str| {
             serde_json::json!({ "Id": id, "Names": [format!("/{id}")], "State": state, "Created": 0,
-                "Labels": { "tugport.managed": "true", "tugport.service": "s", "tugport.deploy": deploy, "com.docker.compose.service": "web" } })
+                "Labels": { "tugport.managed": "true", "tugport.service": "s", "tugport.deploy": deploy, "com.docker.compose.service": svc } })
         };
+        let container = |id: &str, deploy: &str, state: &str| of(id, deploy, state, "web");
         // The live stack's container, and one a cancelled deploy left earlier.
         let listed = Arc::new(Mutex::new(vec![container("old", "d1", "running"), container("gone", "d0", "created")]));
         let late = Arc::new(Mutex::new(Some(container("late", "d2", "created"))));
         let removed = Arc::new(Mutex::new(vec![]));
-        let (l, la, rm) = (listed.clone(), late.clone(), removed.clone());
+        let started = Arc::new(Mutex::new(vec![]));
+        let (l, la, rm, st) = (listed.clone(), late.clone(), removed.clone(), started.clone());
         let api = axum::Router::new().fallback(move |method: Method, uri: Uri| {
-            let (l, la, rm) = (l.clone(), la.clone(), rm.clone());
+            let (l, la, rm, st) = (l.clone(), la.clone(), rm.clone(), st.clone());
             async move {
-                let id = uri.path().trim_end_matches("/stop").rsplit('/').next().unwrap_or_default().to_string();
-                if method == Method::DELETE {
+                let id = uri.path().trim_end_matches("/stop").trim_end_matches("/start").rsplit('/').next().unwrap_or_default().to_string();
+                if uri.path().ends_with("/start") {
+                    util::lock(&st).push(id);
+                } else if method == Method::DELETE {
                     util::lock(&l).retain(|c| c["Id"] != id.as_str());
                     util::lock(&rm).push(id);
                 } else if method == Method::GET {
@@ -830,12 +857,34 @@ mod tests {
         assert_eq!(ids(runtime::current(&app, &s).await.unwrap()), ["old", "late"], "a running deploy's containers count");
         util::lock(&late).replace(container("late2", "d2", "created"));
         // A cancel before `up` (no turn yet) sends no creates and sweeps nothing late.
-        cleanup_after_cancel(&app, &s, "d2", None).await;
+        cleanup_after_cancel(&app, &s, "d2", None, &|_| {}).await;
         assert_eq!(*util::lock(&removed), ["late"]);
         util::lock(&late).replace(container("late3", "d2", "created"));
-        cleanup_after_cancel(&app, &s, "d2", Some((crate::sleep::turn("s").lock_owned().await, vec![]))).await;
+        cleanup_after_cancel(&app, &s, "d2", Some((crate::sleep::turn("s").lock_owned().await, vec![])), &|_| {}).await;
         assert_eq!(*util::lock(&removed), ["late", "late2", "late3"]);
         assert_eq!(ids(runtime::replicas(&app, "s").await.unwrap()), ["old", "gone"]);
+        // Mid-`up`: api's new container exists and its old one was stopped, cache's old one is gone
+        // and web's was not reached. No live file was kept, so the restore can only say so.
+        util::lock(&listed).extend([of("api-old", "d1", "exited", "api"), of("api-new", "d2", "created", "api")]);
+        util::lock(&late).replace(container("late4", "d2", "created"));
+        let ran = |id: &str, svc: &str| Replica { id: id.into(), node: "local".into(), compose_service: Some(svc.into()), state: "running".into(), ..Default::default() };
+        let sent = vec![ran("old", "web"), ran("api-old", "api"), ran("cache-old", "cache")];
+        let logs = Mutex::new(vec![]);
+        cleanup_after_cancel(&app, &s, "d2", Some((crate::sleep::turn("s").lock_owned().await, sent)), &|l| util::lock(&logs).push((l.to_string(), util::lock(&removed).clone()))).await;
+        assert_eq!(*util::lock(&started), ["api-old"], "web's old container is left alone");
+        let logs = util::lock(&logs).clone();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].0, "Could not start api, cache again: no copy of the live version was kept, deploy again");
+        assert_eq!(logs[0].1[3..], ["api-new", "late4"], "after the sweep");
+        // dep (`restart: true`) is stopped for the restore, which fails: it is started again.
+        let live = app.paths.sources().join("s");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("compose-live.yml"), "x-tugport-directory: /nonexistent\nservices:\n  db: {}\n  dep: {depends_on: {db: {restart: true}}}\n").unwrap();
+        util::lock(&listed).push(of("dep-old", "d1", "exited", "dep"));
+        let logs = Mutex::new(vec![]);
+        cleanup_after_cancel(&app, &s, "d2", Some((crate::sleep::turn("s").lock_owned().await, vec![ran("dep-old", "dep")])), &|l| util::lock(&logs).push(l.to_string())).await;
+        assert_eq!(*util::lock(&logs), ["Could not start dep again: the live version's folder is gone, deploy again"]);
+        assert_eq!(*util::lock(&started), ["api-old", "dep-old"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

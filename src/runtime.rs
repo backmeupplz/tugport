@@ -48,6 +48,11 @@ pub struct Replica {
     pub health: Option<String>,
     pub ip: Option<String>,
     pub image: String,
+    #[serde(skip)]
+    pub image_id: String,
+    /// Its anonymous volumes (name, path in the container), for a cancelled Compose deploy to restore.
+    #[serde(skip)]
+    pub anon_volumes: Vec<(String, String)>,
     pub created: i64,
     pub node: String,
     /// The server's name, for people who may not list servers.
@@ -164,10 +169,19 @@ async fn list(app: &App, labels: &[(&str, &str)]) -> Result<Vec<(String, Replica
                 health,
                 ip,
                 image: c.image.unwrap_or_default(),
+                image_id: c.image_id.unwrap_or_default(),
                 created: c.created.unwrap_or_default(),
                 node: node.clone(),
                 node_name: names.get(&node).cloned().unwrap_or_else(|| node.clone()),
                 compose_service: labels.remove("com.docker.compose.service"),
+                anon_volumes: c
+                    .mounts
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m.typ == Some(bollard::models::MountPointTypeEnum::VOLUME))
+                    .filter_map(|m| Some((m.name?, m.destination?)))
+                    .filter(|(n, _)| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .collect(),
             }));
         }
     }
@@ -745,8 +759,11 @@ pub async fn stop_and_remove(app: &App, r: &Replica, timeout_s: i32) -> Result<(
 }
 
 pub async fn remove_service(app: &App, s: &Service, volumes: bool) -> Result<()> {
+    // After a cancelled deploy's cleanup, which may start containers again.
+    let _turn = crate::sleep::turn(&s.id).lock_owned().await;
     if s.kind == "compose" {
         crate::compose::down(s, volumes).await?;
+        crate::compose::drop_kept_images(app, s).await;
     }
     for r in replicas(app, &s.id).await? {
         stop_and_remove(app, &r, 20).await?;

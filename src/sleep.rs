@@ -465,7 +465,7 @@ mod tests {
         // The cleanup lists c0 while it still shows running.
         let cleanup = tokio::spawn({
             let (app, s) = (app.clone(), s.clone());
-            async move { crate::deploy::cleanup_after_cancel(&app, &s, "d2", held).await }
+            async move { crate::deploy::cleanup_after_cancel(&app, &s, "d2", held, &|_| {}).await }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(actions_of(&actions), ["stop c0", "stop c0"]);
@@ -477,7 +477,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A cancelled deploy that stopped nothing, like a Compose stack's `up`, starts nothing again:
+    /// A cancelled deploy that stopped nothing starts nothing again:
     /// a container of the live version that exited on purpose (a one-shot migration) stays down,
     /// and a stop-first rollout's cancel starts only what was up when it stopped it.
     #[tokio::test]
@@ -488,13 +488,13 @@ mod tests {
         runtime::start(&app, "local", "c0").await.unwrap();
         util::lock(&actions).clear();
         let s = store::service(&app, &id).unwrap().unwrap();
-        crate::deploy::cleanup_after_cancel(&app, &s, "d2", Some((turn(&id).lock_owned().await, vec![]))).await;
-        crate::deploy::cleanup_after_cancel(&app, &s, "d2", None).await;
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", Some((turn(&id).lock_owned().await, vec![])), &|_| {}).await;
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", None, &|_| {}).await;
         assert_eq!(actions_of(&actions), Vec::<String>::new());
         // A stop-first rollout's cancel starts what it stopped, not what was already down.
         let mut held = None;
         crate::deploy::stop_old(&app, &s, "d2", &|_| {}, &mut held).await.unwrap();
-        crate::deploy::cleanup_after_cancel(&app, &s, "d2", held).await;
+        crate::deploy::cleanup_after_cancel(&app, &s, "d2", held, &|_| {}).await;
         assert_eq!(actions_of(&actions), ["stop c0", "stop c1", "stop c0", "start c0"]);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -558,7 +558,7 @@ mod tests {
         let s = store::service(&app, &id).unwrap().unwrap();
         let mut held = None;
         crate::deploy::stop_old(&app, &s, "d2", &|_| {}, &mut held).await.unwrap();
-        assert_eq!(held.as_ref().unwrap().1, ["c0"]);
+        assert_eq!(held.as_ref().unwrap().1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["c0"]);
         assert!(actions_of(&actions).contains(&"stop c1".to_string()), "the stop goes to every old replica");
         let _ = std::fs::remove_dir_all(dir);
     }

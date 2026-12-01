@@ -7,7 +7,7 @@
 // services) they are visible in `docker inspect`; wrap each container with the init
 // shim when that matters.
 
-use crate::app::AppState;
+use crate::app::{App, AppState};
 use crate::deploy::{Deploy, DeployLog};
 use crate::model::Source;
 use crate::runtime;
@@ -15,8 +15,10 @@ use crate::store::{self, Service};
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use serde_yaml::{Mapping, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 /// Deploy the stack. Its start takes the service's turn, which goes in `turn` (for a cancel to
 /// hold until its cleanup is done).
@@ -36,19 +38,15 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, tu
     let generated = dir.join(".tugport-compose.yml");
 
     let env = store::resolved_env(app, s)?;
-    // Interpolation reads the stack's own .env only, never files named by COMPOSE_ENV_FILES.
-    let dotenv = dir.join(".env");
-    let env_file = if dotenv.is_file() { dotenv } else { std::path::PathBuf::from("/dev/null") };
     let compose = |args: &[&str]| {
-        let mut c = Command::new("docker");
-        c.args(["compose", "-p", &s.slug(), "-f"]).arg(&generated).arg("--env-file").arg(&env_file).args(args).current_dir(&dir);
-        // The variables feed `${VAR}` interpolation; ones like PATH or DOCKER_CONFIG would steer docker itself.
-        c.envs(crate::proc::tool_env(&env));
+        let mut c = command(s, &dir, &generated, &env);
+        c.args(args);
         c
     };
     let render = async || rewrite(&text, s, &d.id, &network, &runtime::networks(&app.docker).await?);
     let mut yaml = render().await?;
     std::fs::write(&generated, &yaml)?;
+    keep_images(app, s).await;
     log.line("Pulling images");
     crate::proc::run_streamed(compose(&["pull", "--ignore-buildable", "--quiet"]), &|l| log.line(l)).await?;
     // Built before the service's turn, which a wake-up, a start or a stop waits for. `up` keeps
@@ -59,7 +57,10 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, tu
     crate::proc::run_streamed(compose(build), &|l| log.line(l)).await.context("the build failed")?;
     // Under the service's turn: not on a volume a restore has the stack stopped for, nor in the
     // middle of a start or stop.
-    *turn = Some((crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await, vec![]));
+    let held = crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await;
+    // What runs now, for a cancel to start again what `up` took down.
+    let running = runtime::replicas(app, &s.id).await?.into_iter().filter(crate::sleep::up).collect();
+    *turn = Some((held, running));
     log.line("Starting the stack");
     let line = |l: &str| log.line(l);
     let up = || crate::proc::run_streamed(compose(&["up", "-d", "--build", "--remove-orphans", "--wait", "--wait-timeout", "300"]), &line);
@@ -80,14 +81,223 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, tu
         res = up().await;
     }
     res.context("the stack did not become healthy")?;
+    // Without it a cancel restores nothing, rather than an older version. With the folder its
+    // relative paths point into, which a change of source moves.
+    let live = format!("x-tugport-directory: {}\n{yaml}", serde_json::to_string(&dir.to_string_lossy())?);
     runtime::set_live_deploy(app, &s.id, &d.id)?;
+    let tmp = live_file(app, s).with_extension("yml.tmp");
+    if let Err(e) = std::fs::write(&tmp, live).and_then(|()| std::fs::rename(&tmp, live_file(app, s))) {
+        log.line(&format!("Warning: could not keep the stack's file for a cancel to restore: {e}"));
+        let _ = std::fs::remove_file(live_file(app, s));
+    }
     crate::proxy::reload(app);
     Ok(())
+}
+
+/// `docker compose` on the stack in `dir`, with the compose file `file`.
+fn command(s: &Service, dir: &Path, file: &Path, env: &BTreeMap<String, Zeroizing<String>>) -> Command {
+    // Interpolation reads the stack's own .env only, never files named by COMPOSE_ENV_FILES.
+    let dotenv = dir.join(".env");
+    let env_file = if dotenv.is_file() { dotenv } else { PathBuf::from("/dev/null") };
+    let mut c = Command::new("docker");
+    c.args(["compose", "-p", &s.slug(), "-f"]).arg(file).arg("--project-directory").arg(dir).arg("--env-file").arg(&env_file).current_dir(dir);
+    // The variables feed `${VAR}` interpolation; ones like PATH or DOCKER_CONFIG would steer docker itself.
+    c.envs(crate::proc::tool_env(env));
+    c
+}
+
+/// The generated file of the live deploy, kept outside the checkout (which the next deploy replaces).
+fn live_file(app: &App, s: &Service) -> PathBuf {
+    app.paths.sources().join(&s.id).join("compose-live.yml")
+}
+
+/// Where the images of the stack's running containers are kept while a deploy runs.
+fn kept_repo(s: &Service) -> String {
+    format!("tugport-keep-{}", s.id)
+}
+
+/// Keep the images of the stack's running containers under a tag of their own, for a cancel to
+/// start them again: `pull` and `build` move the tags they go by, and Docker then forgets them.
+async fn keep_images(app: &App, s: &Service) {
+    drop_kept_images(app, s).await;
+    let live = runtime::live_deploy(app, &s.id);
+    for r in runtime::replicas(app, &s.id).await.unwrap_or_default().iter().filter(|r| crate::sleep::up(r) && live.as_deref() == Some(r.deploy.as_str())) {
+        if let Some(svc) = &r.compose_service {
+            let opts = bollard::query_parameters::TagImageOptionsBuilder::new().repo(&kept_repo(s)).tag(svc).build();
+            let _ = app.docker.tag_image(&r.image_id, Some(opts)).await;
+        }
+    }
+}
+
+/// Untag what `keep_images` kept, once the deploy is over (restored containers keep their image).
+pub async fn drop_kept_images(app: &App, s: &Service) {
+    let filters = HashMap::from([("reference".to_string(), vec![kept_repo(s)])]);
+    let opts = bollard::query_parameters::ListImagesOptions { filters: Some(filters), ..Default::default() };
+    for i in app.docker.list_images(Some(opts)).await.unwrap_or_default() {
+        for t in i.repo_tags.iter().filter(|t| t.starts_with(&format!("{}:", kept_repo(s)))) {
+            let rm = bollard::query_parameters::RemoveImageOptions { force: true, noprune: false };
+            let _ = app.docker.remove_image(t, Some(rm), None).await;
+        }
+    }
+}
+
+/// After a cancel during `up`, under the service's turn: create again, from the live deploy's
+/// file, with the images kept for it and the anonymous volumes its containers had, the services
+/// `up` recreated (it removed their old containers, and the cleanup the new ones), the ones in
+/// `restarted` that would not start, and the services in the namespace of any of these or of
+/// `restarted` (cut off from it).
+// ponytail: the variables and the checkout's files are today's, not the live deploy's.
+pub async fn restore(app: &App, s: &Service, ran: &[runtime::Replica], restarted: &[String], log: &(dyn Fn(&str) + Sync)) {
+    let doc = std::fs::read_to_string(live_file(app, s)).ok().and_then(|t| parse(&t).ok());
+    // Compose stops these first, and a stop it sent finishes after the cancel (the container shows
+    // running until then): finish it, so `to_restore` sees them down.
+    let stopping: Vec<_> = ran.iter().filter(|r| r.compose_service.as_deref().is_some_and(|n| restarts_with_dependency(doc.as_ref(), n))).collect();
+    for r in &stopping {
+        let _ = runtime::stop(app, &r.node, &r.id, 30).await;
+    }
+    if !create_again(app, s, ran, restarted, doc, log).await {
+        // What `up` had not replaced yet runs again, rather than staying down.
+        for r in stopping {
+            let _ = runtime::start(app, &r.node, &r.id).await;
+        }
+    }
+}
+
+/// `restore`'s creates; false if they failed.
+async fn create_again(app: &App, s: &Service, ran: &[runtime::Replica], restarted: &[String], mut doc: Option<Value>, log: &(dyn Fn(&str) + Sync)) -> bool {
+    // Not an empty list: everything would look lost, and be created again.
+    let left = match runtime::replicas(app, &s.id).await {
+        Ok(left) => left,
+        Err(e) => {
+            log(&format!("Could not check what to start again: {e:#}"));
+            return false;
+        }
+    };
+    let names: Vec<String> = to_restore(ran, &left, restarted, doc.as_ref()).into_iter().map(String::from).collect();
+    if names.is_empty() {
+        return true;
+    }
+    let list = names.join(", ");
+    let fail = |why: &str| {
+        log(&format!("Could not start {list} again: {why}"));
+        false
+    };
+    let Some(doc) = doc.as_mut() else { return fail("no copy of the live version was kept, deploy again") };
+    let dir = doc.get("x-tugport-directory").and_then(Value::as_str).map(PathBuf::from);
+    let Some(dir) = dir.filter(|d| d.is_dir()) else { return fail("the live version's folder is gone, deploy again") };
+    let env = match store::resolved_env(app, s) {
+        Ok(env) => env,
+        Err(e) => return fail(&format!("{e:#}")),
+    };
+    let mut unkept = vec![];
+    for n in &names {
+        let tag = format!("{}:{n}", kept_repo(s));
+        let image = app.docker.inspect_image(&tag).await.is_ok().then_some(tag.as_str());
+        if image.is_none() {
+            unkept.push(n.as_str());
+        }
+        // ponytail: a service with several replicas gets fresh anonymous volumes; compose has no
+        // per-replica volumes to pin them with.
+        let svc = doc.get("services").and_then(|m| m.get(n.as_str()));
+        let scale = svc.and_then(|s| s.get("scale").or_else(|| s.get("deploy").and_then(|d| d.get("replicas")))).map_or(1, |v| v.as_u64().unwrap_or(0));
+        let mine: Vec<_> = ran.iter().filter(|r| r.compose_service.as_deref() == Some(n.as_str())).collect();
+        pin(doc, n, image, if let ([r], 1) = (&mine[..], scale) { &r.anon_volumes } else { &[] });
+    }
+    let file = app.paths.sources().join(&s.id).join("compose-restore.yml");
+    if let Err(e) = serde_yaml::to_string(doc).map_err(anyhow::Error::from).and_then(|y| Ok(std::fs::write(&file, y)?)) {
+        return fail(&format!("{e:#}"));
+    }
+    log(&format!("Starting {list} again on the live version"));
+    if !unkept.is_empty() {
+        log(&format!("{} start on the images they have now: theirs were not kept", unkept.join(", ")));
+    }
+    let mut c = command(s, &dir, &file, &env);
+    c.args(["up", "-d", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", "--"]).args(&names);
+    let ok = crate::proc::output(c).await.map_err(|e| fail(&format!("{e:#}"))).is_ok();
+    let _ = std::fs::remove_file(file);
+    ok
+}
+
+/// Point service `n` of the compose file `doc` at `image` and at the existing volumes `vols`
+/// (name, path in the container), in place of what it mounts at those paths.
+fn pin(doc: &mut Value, n: &str, image: Option<&str>, vols: &[(String, String)]) {
+    let Some(Value::Mapping(svc)) = doc.get_mut("services").and_then(|m| m.get_mut(n)) else { return };
+    if let Some(image) = image {
+        svc.insert("image".into(), image.into());
+        svc.remove("build");
+        svc.remove("pull_policy");
+    }
+    if vols.is_empty() {
+        return;
+    }
+    let target = |v: &Value| match plain(v) {
+        Value::String(s) => s.split(':').nth(1).or(Some(s)).map(|t| t.trim_end_matches('/').to_string()),
+        m => str_at(m, "target").map(|t| t.trim_end_matches('/').to_string()),
+    };
+    let mut mounts: Vec<Value> = svc.get("volumes").map(|v| list(plain(v)).into_iter().cloned().collect()).unwrap_or_default();
+    mounts.retain(|v| !vols.iter().any(|(_, p)| target(v).as_deref() == Some(p.trim_end_matches('/'))));
+    mounts.extend(vols.iter().map(|(name, p)| Value::from(format!("{name}:{p}"))));
+    svc.insert("volumes".into(), Value::Sequence(mounts));
+    let Some(root) = doc.as_mapping_mut() else { return };
+    if !root.get("volumes").is_some_and(Value::is_mapping) {
+        root.insert("volumes".into(), Value::Mapping(Mapping::new()));
+    }
+    if let Some(Value::Mapping(top)) = root.get_mut("volumes") {
+        for (name, _) in vols {
+            top.insert(name.as_str().into(), serde_yaml::from_str("{external: true}").unwrap_or_default());
+        }
+    }
+}
+
+/// The services `restore` creates again, of those in `ran` that the live file `doc` still has:
+/// the ones whose container is gone from `left` or (of `restarted`) is not up, and the services in
+/// their namespace or in that of a `restarted` one (`network_mode: service:vpn`), and those not up
+/// that `depends_on` a service with `restart: true` (compose stops them before it recreates that
+/// one, which every deploy does).
+fn to_restore<'a>(ran: &'a [runtime::Replica], left: &[runtime::Replica], restarted: &[String], doc: Option<&Value>) -> Vec<&'a str> {
+    let known = doc.and_then(|d| d.get("services")).and_then(Value::as_mapping);
+    let ran_here = || ran.iter().filter_map(|r| r.compose_service.as_deref()).filter(|n| known.is_none_or(|m| m.contains_key(*n)));
+    let mut out: Vec<&str> = ran
+        .iter()
+        .filter(|r| match left.iter().find(|l| l.id == r.id) {
+            None => true,
+            Some(l) => !crate::sleep::up(l) && r.compose_service.as_ref().is_some_and(|n| restarted.contains(n)),
+        })
+        .filter_map(|r| r.compose_service.as_deref())
+        .filter(|n| known.is_none_or(|m| m.contains_key(*n)))
+        .collect();
+    let down = |n: &str| ran.iter().filter(|r| r.compose_service.as_deref() == Some(n)).any(|r| left.iter().any(|l| l.id == r.id && !crate::sleep::up(l)));
+    let joins = |n: &str, out: &[&str]| {
+        let svc = known.and_then(|m| m.get(n)).map(plain);
+        let hit = |v: &str| out.contains(&v) || restarted.iter().any(|r| r == v);
+        let shares = ["network_mode", "pid", "ipc"].iter().any(|k| svc.and_then(|s| str_at(s, k)).and_then(|v| v.strip_prefix("service:")).is_some_and(hit));
+        shares || down(n) && restarts_with_dependency(doc, n)
+    };
+    loop {
+        let more: Vec<&str> = ran_here().filter(|n| !out.contains(n) && joins(n, &out)).collect();
+        if more.is_empty() {
+            break;
+        }
+        out.extend(more);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether service `n` of the compose file `doc` `depends_on` a service with `restart: true`.
+fn restarts_with_dependency(doc: Option<&Value>, n: &str) -> bool {
+    let deps = doc.and_then(|d| d.get("services")).and_then(|m| m.get(n)).map(plain).and_then(|s| s.get("depends_on")).map(plain).and_then(Value::as_mapping);
+    deps.is_some_and(|d| d.values().any(|v| plain(v).get("restart").map(plain).and_then(Value::as_bool) == Some(true)))
 }
 
 /// Add Tugport labels, the project network and log limits to every compose service.
 fn rewrite(text: &str, s: &Service, deploy_id: &str, network: &str, nets: &HashMap<String, Vec<IpNet>>) -> Result<String> {
     let mut doc = parse(text)?;
+    // Tugport's own, in the file it keeps of the live deploy.
+    if let Some(m) = doc.as_mapping_mut() {
+        m.remove("x-tugport-directory");
+    }
     if !s.spec.privileged {
         check_untrusted(&doc)?;
     }
@@ -519,6 +729,55 @@ mod tests {
         }
         s.spec.privileged = true;
         assert!(rewrite("services:\n  web:\n    image: x\n    network_mode: host\n", &s, "d1", "tp-shop", &HashMap::new()).is_ok());
+    }
+
+    #[test]
+    fn a_restore_pins_the_kept_image_and_the_old_anonymous_volumes() {
+        let mut doc = parse("x-tugport-directory: \"/srv/x\"\nservices:\n  db:\n    build: .\n    pull_policy: build\n    volumes: [\"/data/\", \"named:/keep\", {type: volume, target: /cache}]\n  web: {image: x}\nvolumes: {named: {}}\n").unwrap();
+        let vols = [("a".repeat(64), "/data".to_string()), ("b".repeat(64), "/cache".to_string()), ("c".repeat(64), "/var/lib".to_string())];
+        pin(&mut doc, "db", Some("tugport-keep-s:db"), &vols);
+        pin(&mut doc, "web", None, &[]);
+        pin(&mut doc, "gone", Some("i"), &vols[..1]);
+        let want = format!(
+            "x-tugport-directory: /srv/x\nservices:\n  db:\n    image: tugport-keep-s:db\n    volumes:\n    - named:/keep\n    - {a}:/data\n    - {b}:/cache\n    - {c}:/var/lib\n  web:\n    image: x\nvolumes:\n  named: {{}}\n  {a}:\n    external: true\n  {b}:\n    external: true\n  {c}:\n    external: true\n",
+            a = "a".repeat(64),
+            b = "b".repeat(64),
+            c = "c".repeat(64)
+        );
+        assert_eq!(serde_yaml::to_string(&doc).unwrap(), want);
+        // A stack's own key of that name never reaches the generated file.
+        let s = stack();
+        let out = rewrite("x-tugport-directory: /etc\nservices:\n  web: {image: x}\n", &s, "d1", "tp-shop", &HashMap::new()).unwrap();
+        assert!(!out.contains("x-tugport-directory"));
+    }
+
+    #[test]
+    fn a_cancel_restores_only_services_that_lost_a_running_container() {
+        let rep = |id: &str, svc: &str, state: &str| runtime::Replica { id: id.into(), compose_service: Some(svc.into()), state: state.into(), ..Default::default() };
+        let doc = |t: &str| parse(t).unwrap();
+        // web, db, side and job ran; `up` replaced one of web's containers, db's survived, side's
+        // was started again but would not run, job finished on its own, and api is not in the file.
+        let ran = [rep("w1", "web", "running"), rep("w2", "web", "running"), rep("d1", "db", "running"), rep("s1", "side", "running"), rep("j1", "job", "running"), rep("a1", "api", "running")];
+        let left = [rep("d1", "db", "running"), rep("w2", "web", "running"), rep("s1", "side", "exited"), rep("j1", "job", "exited")];
+        let file = doc("services:\n  web: {}\n  db: {}\n  side: {}\n  job: {}\n  once: {}\n");
+        assert_eq!(to_restore(&ran, &left, &["side".into()], Some(&file)), ["side", "web"]);
+        // With no live file, what was lost is still named (to say it can't come back).
+        assert_eq!(to_restore(&ran, &left, &[], None), ["api", "web"]);
+        // app runs in vpn's network, which runs in x's: x came back, so both join it again; so does
+        // side, in the namespace of db, which was started again.
+        let ran = [rep("x1", "x", "running"), rep("v1", "vpn", "running"), rep("a1", "app", "running"), rep("o1", "other", "running"), rep("d1", "db", "running"), rep("s1", "side", "running")];
+        let left = [rep("v1", "vpn", "running"), rep("a1", "app", "running"), rep("o1", "other", "running"), rep("d1", "db", "running"), rep("s1", "side", "running")];
+        let file = doc("services:\n  x: {}\n  vpn: {network_mode: \"service:x\"}\n  app: {network_mode: \"service:vpn\"}\n  other: {pid: \"service:web\"}\n  db: {}\n  side: {ipc: \"service:db\"}\n");
+        assert_eq!(to_restore(&ran, &left, &["db".into()], Some(&file)), ["app", "side", "vpn", "x"]);
+        assert!(to_restore(&ran, &ran, &[], Some(&file)).is_empty(), "nothing lost, nothing restarted");
+        // Compose stopped app and worker (`restart: true`) before it recreated db and app; job (no
+        // `restart`) finished on its own. Whether or not db was reached yet. (`restore` stops a
+        // service like web first, so it is never still up there.)
+        let ran = [rep("d1", "db", "running"), rep("a1", "app", "running"), rep("w1", "worker", "running"), rep("j1", "job", "running"), rep("x1", "web", "running")];
+        let left = [rep("d1", "db", "running"), rep("a1", "app", "exited"), rep("w1", "worker", "exited"), rep("j1", "job", "exited"), rep("x1", "web", "running")];
+        let file = doc("services:\n  db: {}\n  app: {depends_on: {db: {condition: service_healthy, restart: true}}}\n  worker: {depends_on: {app: {restart: true}}}\n  job: {depends_on: {db: {condition: service_started}}}\n  web: {depends_on: {db: {restart: true}}}\n");
+        assert_eq!(to_restore(&ran, &left, &["db".into()], Some(&file)), ["app", "worker"]);
+        assert_eq!(to_restore(&ran, &left, &[], Some(&file)), ["app", "worker"]);
     }
 
     #[test]

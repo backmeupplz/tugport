@@ -137,27 +137,29 @@ ${body}
 /** Plain text of a Markdown snippet: links, code marks and emphasis dropped. */
 const plain = (md) => md.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/[`*]/g, "").replace(/\s+/g, " ").trim();
 
-/** Structured data for a tested guide: TechArticle, a HowTo from its "Step N:" sections and a FAQPage from its questions. */
+/** Structured data for a guide: TechArticle, a HowTo when it has "Step N:" sections, and a FAQPage from its questions. */
 function guideLd(g, markdown) {
   const url = `https://tugport.com/docs/${g.slug}/`;
   const author = { "@type": "Person", name: "Nikita Kolmogorov", url: "https://borodutch.com" };
-  const sections = (level) => markdown.split(new RegExp(`^${level} `, "m")).slice(1).map((chunk) => {
+  const date = g.tested ?? g.checked;
+  const sections = (src, level) => src.split(new RegExp(`^${level} `, "m")).slice(1).map((chunk) => {
     const [head, ...rest] = chunk.split("\n");
     const paragraphs = rest.join("\n").replace(/```[\s\S]*?```/g, "").split(/\n\s*\n/).map((x) => x.trim()).filter((x) => x && !/^(\d+\.|-|#)/.test(x));
     return { head: head.trim(), text: plain(paragraphs[0] ?? ""), all: plain(paragraphs.join(" ")) };
   });
-  const steps = sections("##").filter((x) => /^Step \d+:/.test(x.head));
-  const faq = markdown.includes("## Frequently asked questions") ? sections("###").filter((x) => x.head.endsWith("?")) : [];
+  const steps = sections(markdown, "##").filter((x) => /^Step \d+:/.test(x.head));
+  const faqChunk = markdown.split(/^## Frequently asked questions\s*$/m)[1]?.split(/^## /m)[0] ?? "";
+  const faq = faqChunk ? sections(faqChunk, "###").filter((x) => x.head.endsWith("?")) : [];
   const ids = markdown.match(/^## (.+)$/gm).map((h) => h.slice(3));
   const anchor = (h) => `${url}#${h.toLowerCase().replace(/[^\p{L}\p{N}\- ]/gu, "").replace(/ /g, "-")}`;
   return {
     "@context": "https://schema.org",
     "@graph": [
       { "@type": "TechArticle", headline: g.title, description: g.blurb, url, mainEntityOfPage: url, inLanguage: "en",
-        datePublished: g.tested, dateModified: g.tested, author, publisher: { "@type": "Organization", name: "Tugport", url: "https://tugport.com/" },
+        datePublished: g.published ?? date, dateModified: date, author, publisher: { "@type": "Organization", name: "Tugport", url: "https://tugport.com/" },
         image: `https://tugport.com/og/${g.slug}.png`, proficiencyLevel: "Beginner" },
-      { "@type": "HowTo", name: g.title, description: g.blurb,
-        step: steps.map((x, i) => ({ "@type": "HowToStep", position: i + 1, name: x.head.replace(/^Step \d+:\s*/, ""), url: anchor(ids.find((h) => h === x.head)), text: x.all })) },
+      ...(steps.length ? [{ "@type": "HowTo", name: g.title, description: g.blurb,
+        step: steps.map((x, i) => ({ "@type": "HowToStep", position: i + 1, name: x.head.replace(/^Step \d+:\s*/, ""), url: anchor(ids.find((h) => h === x.head)), text: x.all })) }] : []),
       ...(faq.length ? [{ "@type": "FAQPage", mainEntity: faq.map((x) => ({ "@type": "Question", name: x.head, acceptedAnswer: { "@type": "Answer", text: x.all } })) }] : []),
     ],
   };
@@ -189,7 +191,7 @@ ${html}
 </div>`;
   mkdirSync(new URL(`${g.slug}/`, out), { recursive: true });
   writeFileSync(new URL(`${g.slug}/index.html`, out), page({ title: g.title, description: g.blurb, path: `/docs/${g.slug}/`, body,
-    image: g.slug, alt: `${g.title}. Tugport docs.`, ld: g.tested ? guideLd(g, markdown) : undefined }));
+    image: g.slug, alt: `${g.title}. Tugport docs.`, ld: (g.tested || g.checked) ? guideLd(g, markdown) : undefined }));
   writeFileSync(new URL(`${g.slug}.md`, out), markdown);
 }
 

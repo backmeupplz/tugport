@@ -45,6 +45,7 @@ pub fn router(app: AppState) -> Router {
         .route("/api/keys/{id}", delete(access::revoke_key))
         .route("/api/keys/{id}/rotate", post(access::rotate_key))
         .route("/api/settings", get(access::get_settings).patch(access::update_settings))
+        .route("/api/settings/cleanup", get(access::get_cleanup).patch(access::update_cleanup))
         .route("/api/audit", get(access::audit))
         .route("/api/requests", get(observe::requests))
         .route("/api/requests/summary", get(observe::request_summary))

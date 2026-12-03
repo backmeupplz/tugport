@@ -222,6 +222,8 @@ To connect a GitHub App, `POST /api/git/github/manifest` takes `{organization?}`
 |---|---|---|
 | GET | `/api/settings` | Owner only. |
 | PATCH | `/api/settings` | Owner only; takes a JSON merge patch. |
+| GET | `/api/settings/cleanup` | The owner or the `admin` role on all projects (an agent, say): `{docker_cleanup, log_cleanup}`. |
+| PATCH | `/api/settings/cleanup` | The same callers; a JSON merge patch of those two fields only (any other field, nested ones included, is refused; `null` resets one to its default), e.g. `{"log_cleanup": {"enabled": true, "max_days": 30, "max_gb": 40}}`. A changed `log_cleanup` that is on needs `max_gb` of at least 1 and `max_days` (when set) of at least 1; turning it off always works. Returns both fields and records `settings.cleanup`, with the patch sent, in the audit log. |
 
 The settings fields are:
 - `panel_domain`
@@ -231,7 +233,7 @@ The settings fields are:
 - `acme_email`
 - `deploy_policy`
 - `docker_cleanup: {enabled, interval_hours, build_cache_gb}`
-- `log_cleanup: {enabled, max_gb, max_days}`
+- `log_cleanup: {enabled, max_gb, max_days}`: when on, deletes the oldest log days beyond `max_gb` or older than `max_days`
 - `trusted_proxies`: ranges (Cloudflare's, a load balancer's) whose X-Forwarded-For names the visitor; apps get it in `X-Real-IP`. When Cloudflare connects to the server itself (from its published ranges, or through the tunnel) entries a client wrote into X-Forwarded-For ahead of the `CF-Connecting-IP` address are ignored, and a request from a Cloudflare Worker on another zone gets Cloudflare's Worker address `2a06:98c0:3600::103`. A Worker can write these headers itself when it reaches the server without passing through your zone, so with Cloudflare's ranges here, serve hosts through Cloudflare's proxy or tunnel rather than DNS-only. Cloudflare's headers from anyone else, such as a load balancer, are ignored
 - `builds: {max_parallel, cpus, memory_mb}` (`max_parallel` applies at once)
 - `alerts: {cpu_percent, memory_percent, disk_percent, gpu_temp_c, for_minutes}`

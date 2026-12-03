@@ -652,9 +652,14 @@ pub async fn get_settings(State(app): State<AppState>, _: Owner) -> ApiResult<Js
 }
 
 pub async fn update_settings(State(app): State<AppState>, Owner(a): Owner, Json(patch): Json<Value>) -> ApiResult<Json<Settings>> {
-    let next: Settings = super::patched(&app.settings(), &patch, "settings")?;
-    let (was, now) = (app.settings().builds.max_parallel.max(1), next.builds.max_parallel.max(1));
-    app.db.set_setting("instance", &next)?;
+    let (cur, next) = {
+        let _w = settings_write();
+        let cur = stored_settings(&app)?;
+        let next: Settings = super::patched(&cur, &patch, "settings")?;
+        app.db.set_setting("instance", &next)?;
+        (cur, next)
+    };
+    let (was, now) = (cur.builds.max_parallel.max(1), next.builds.max_parallel.max(1));
     // Parallel builds apply at once: more slots now, fewer as running builds finish.
     if now > was {
         app.build_slots.add_permits((now - was) as usize);
@@ -669,6 +674,83 @@ pub async fn update_settings(State(app): State<AppState>, Owner(a): Owner, Json(
     a.audit(&app, "settings.update", None, Some(&patch.as_object().map(|o| names(o.keys())).unwrap_or_default()));
     app.emit("settings", None, None, json!({}));
     Ok(Json(next))
+}
+
+/// The stored settings for a change: unlike `app.settings()`, a failed read is an error, not the
+/// defaults (which the change would then write over every other field).
+fn stored_settings(app: &AppState) -> ApiResult<Settings> {
+    Ok(app.db.get_setting("instance")?.unwrap_or_default())
+}
+
+/// Held from reading the settings to writing them back, so the owner's and an agent's changes
+/// never write over each other's fields.
+fn settings_write() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The housekeeping part of the settings, which admins of every project (agents, say) may change too.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cleanup {
+    docker_cleanup: crate::app::DockerCleanup,
+    log_cleanup: crate::app::LogCleanup,
+}
+
+fn cleanup_of(s: Settings) -> Cleanup {
+    Cleanup { docker_cleanup: s.docker_cleanup, log_cleanup: s.log_cleanup }
+}
+
+/// `current` with a merge patch of its cleanup fields applied; any other field is refused.
+fn cleanup_patched(current: Settings, patch: &Value) -> ApiResult<Settings> {
+    let cur = serde_json::to_value(cleanup_of(current.clone()))?;
+    // Objects only: serde reads an array as the struct's fields by position, past the name check below.
+    let Some(fields) = patch.as_object().filter(|o| o.values().all(|v| v.is_object() || v.is_null())) else {
+        return Err(ApiError::bad_request("send an object of cleanup settings, each an object or null"));
+    };
+    // Nested names too: the stored structs ignore unknown ones, so a typo would quietly change nothing.
+    for (k, v) in fields {
+        if cur.get(k).is_none() {
+            return Err(ApiError::bad_request(format!("{k} is not a cleanup setting")));
+        }
+        if let Some(f) = v.as_object().into_iter().flat_map(|o| o.keys()).find(|f| cur[k.as_str()].get(f.as_str()).is_none()) {
+            return Err(ApiError::bad_request(format!("{k}.{f} is not a cleanup setting")));
+        }
+    }
+    let next: Cleanup = super::patched(&cleanup_of(current.clone()), patch, "cleanup settings")?;
+    // A cap near zero deletes every log, today's included (turning cleanup off is always allowed).
+    let l = &next.log_cleanup;
+    if l.enabled && *l != current.log_cleanup && (l.max_gb < 1.0 || l.max_days == Some(0)) {
+        return Err(ApiError::bad_request("log_cleanup needs max_gb of at least 1 and max_days of at least 1"));
+    }
+    Ok(Settings { docker_cleanup: next.docker_cleanup, log_cleanup: next.log_cleanup, ..current })
+}
+
+fn require_housekeeping(a: &Auth) -> ApiResult<()> {
+    if a.0.is_owner || a.0.all_projects_role >= Some(Role::Admin) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("cleanup settings need the owner or the admin role on all projects"))
+    }
+}
+
+pub async fn get_cleanup(State(app): State<AppState>, a: Auth) -> ApiResult<Json<Cleanup>> {
+    require_housekeeping(&a)?;
+    Ok(Json(cleanup_of(app.settings())))
+}
+
+pub async fn update_cleanup(State(app): State<AppState>, a: Auth, Json(patch): Json<Value>) -> ApiResult<Json<Cleanup>> {
+    require_housekeeping(&a)?;
+    let next = {
+        let _w = settings_write();
+        let next = cleanup_patched(stored_settings(&app)?, &patch)?;
+        app.db.set_setting("instance", &next)?;
+        next
+    };
+    // The values too: none are secret, and the owner sees what an agent set.
+    a.audit(&app, "settings.cleanup", None, Some(&patch.to_string()));
+    app.emit("settings", None, None, json!({}));
+    Ok(Json(cleanup_of(next)))
 }
 
 #[derive(Deserialize)]
@@ -725,8 +807,61 @@ pub async fn update_apply(State(app): State<AppState>, Owner(a): Owner) -> ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::UpdateUserBody;
+    use super::{UpdateUserBody, cleanup_patched, require_housekeeping};
+    use crate::api::Auth;
+    use crate::app::Settings;
+    use crate::auth::{Principal, Role, UserKind};
     use serde_json::json;
+
+    #[test]
+    fn cleanup_needs_owner_or_admin_on_all_projects() {
+        let who = |is_owner, all_projects_role, project: Option<Role>| {
+            Auth(Principal {
+                user_id: "u".into(),
+                name: "u".into(),
+                kind: UserKind::Agent,
+                is_owner,
+                all_projects_role,
+                project_roles: project.map(|r| [("p".to_string(), r)].into()).unwrap_or_default(),
+                grants: vec![],
+                key_id: None,
+                ip: None,
+            })
+        };
+        assert!(require_housekeeping(&who(true, None, None)).is_ok());
+        assert!(require_housekeeping(&who(false, Some(Role::Admin), None)).is_ok());
+        assert!(require_housekeeping(&who(false, Some(Role::Operator), None)).is_err());
+        assert!(require_housekeeping(&who(false, None, Some(Role::Admin))).is_err());
+        assert!(require_housekeeping(&who(false, None, None)).is_err());
+    }
+
+    #[test]
+    fn cleanup_patches_only_cleanup() {
+        let cur = Settings { panel_domain: Some("panel.example.com".into()), ..Settings::default() };
+        let next = cleanup_patched(cur.clone(), &json!({ "log_cleanup": { "enabled": true, "max_days": 30, "max_gb": 40 } })).unwrap();
+        assert!(next.log_cleanup.enabled && next.log_cleanup.max_days == Some(30) && next.log_cleanup.max_gb == 40.0);
+        assert_eq!(next.docker_cleanup, cur.docker_cleanup);
+        assert_eq!(next.panel_domain, cur.panel_domain);
+        assert!(cleanup_patched(cur.clone(), &json!({ "panel_domain": "evil.example.com" })).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!({ "log_cleanup": { "enabled": true, "max_gb": 0.5 } })).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!({ "log_cleanup": { "enabled": true, "max_days": 0 } })).is_err());
+        // A low cap while off is harmless; turning it on is checked.
+        let off_low = cleanup_patched(cur.clone(), &json!({ "log_cleanup": { "max_gb": 0.5 } })).unwrap();
+        assert!(cleanup_patched(off_low, &json!({ "log_cleanup": { "enabled": true } })).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!({ "log_cleanup": { "max_day": 30 } })).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!([])).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!({ "panel_domain": null })).is_err());
+        assert!(cleanup_patched(cur.clone(), &json!({ "log_cleanup": [true, 0.5] })).is_err());
+        assert_eq!(cleanup_patched(next.clone(), &json!({ "log_cleanup": null })).unwrap().log_cleanup, Settings::default().log_cleanup);
+        // An owner-set cap below the floor doesn't block changes to Docker cleanup.
+        let low = Settings { log_cleanup: crate::app::LogCleanup { max_gb: 0.0, ..Default::default() }, ..Settings::default() };
+        assert!(cleanup_patched(low.clone(), &json!({ "docker_cleanup": { "enabled": false } })).is_ok());
+        // Nor turning log cleanup off.
+        let low_on = Settings { log_cleanup: crate::app::LogCleanup { enabled: true, ..low.log_cleanup.clone() }, ..low };
+        assert!(cleanup_patched(low_on, &json!({ "log_cleanup": { "enabled": false } })).is_ok());
+        assert!(cleanup_patched(cur, &json!({ "docker_cleanup": { "interval_hours": 12 } })).unwrap().docker_cleanup.interval_hours == 12);
+        assert_eq!(cleanup_patched(next, &json!({ "log_cleanup": { "max_days": null } })).unwrap().log_cleanup.max_days, None);
+    }
 
     #[test]
     fn user_updates_leave_unsent_access_alone() {

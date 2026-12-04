@@ -232,7 +232,7 @@ The settings fields are:
 - `legacy_listen`: an extra address that only serves deploy webhooks (`0.0.0.0:3000` keeps Easypanel's webhook URLs working)
 - `acme_email`
 - `deploy_policy`
-- `docker_cleanup: {enabled, interval_hours, build_cache_gb}`
+- `docker_cleanup: {enabled, interval_hours, build_cache_gb}`: when on, every `interval_hours` (at least 1) removes leftover containers, images no deploy can roll back to and dangling layers, and trims the build cache to `build_cache_gb`; named volumes are never touched
 - `log_cleanup: {enabled, max_gb, max_days}`: when on, deletes the oldest log days beyond `max_gb` or older than `max_days`
 - `trusted_proxies`: ranges (Cloudflare's, a load balancer's) whose X-Forwarded-For names the visitor; apps get it in `X-Real-IP`. When Cloudflare connects to the server itself (from its published ranges, or through the tunnel) entries a client wrote into X-Forwarded-For ahead of the `CF-Connecting-IP` address are ignored, and a request from a Cloudflare Worker on another zone gets Cloudflare's Worker address `2a06:98c0:3600::103`. A Worker can write these headers itself when it reaches the server without passing through your zone, so with Cloudflare's ranges here, serve hosts through Cloudflare's proxy or tunnel rather than DNS-only. Cloudflare's headers from anyone else, such as a load balancer, are ignored
 - `builds: {max_parallel, cpus, memory_mb}` (`max_parallel` applies at once)

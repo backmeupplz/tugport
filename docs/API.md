@@ -106,7 +106,7 @@ Every field has a default. See `src/model.rs`.
 | `rollout` | `{strategy: start_first\|stop_first, drain_s, health_timeout_s, keep_images}` |
 | `deploy_policy` | `cancel` or `queue` |
 | Container options | `gpu`, `cap_add`, `cap_drop`, `groups`, `sysctls`, `privileged`, `docker_socket`, `host_network`, `no_new_privileges` |
-| `auto_update` | `{enabled, interval_minutes, policy: digest\|same_major}` |
+| `auto_update` | `{enabled, interval_minutes, policy: digest\|same_major}`. When an auto-update deploy can't pull its new tag (say, the tag isn't yet published for this platform), with `same_major` the next check deploys it again every `interval_minutes`, up to five more times for that tag, until it goes live, another deploy replaces it or the service is stopped. |
 | `placement` | `{node, region, labels}`: `node` is a server id or name; labels must all match. Services with a database, volumes or bind mounts, host ports, host networking or the Docker socket stay on the server they first ran on. Other services spread their replicas over the eligible servers. |
 | `autoscale` | `{min, max, cpu_percent, rps}`: replicas follow total CPU (percent of one core per replica) or requests per second per replica. More start at once; extras leave after five quiet minutes. |
 | `sleep` | `{idle_minutes}`: the service stops after that long without requests and starts again on the next one (web apps only). Requests wait until the app answers on the port of the domain they came to; with domains on several ports, the others may answer a moment later. |

@@ -276,6 +276,7 @@ async fn serve() -> Result<()> {
     tokio::spawn(api::warm_docker_usage(app.clone()));
     tokio::spawn(requests::run(app.clone()));
     tokio::spawn(autoupdate::run(app.clone()));
+    tokio::spawn(api::hooks::catch_up(app.clone()));
     tokio::spawn(backup::scheduler(app.clone()));
     tokio::spawn(tunnel::run(app.clone()));
     tokio::spawn(updates::auto(app.clone()));

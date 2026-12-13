@@ -448,6 +448,8 @@ pub struct Push {
     pub repo: String,
     pub branch: String,
     pub sha: String,
+    /// The branch's commit before the push ("" when the host did not say).
+    pub before: String,
     pub message: String,
     pub pusher: String,
     /// Files touched by the pushed commits; None when the host did not list them.
@@ -489,7 +491,8 @@ pub fn parse_push(headers: &axum::http::HeaderMap, body: &[u8]) -> Option<Push> 
     });
     // Hosts cap the commit list (GitHub sends at most 20); then we cannot know every file.
     let changed = changed.filter(|c| !c.is_empty() && v["commits"].as_array().is_some_and(|a| a.len() < 20));
-    Some(Push { repo, branch, sha, message, pusher, changed })
+    let before = v["before"].as_str().unwrap_or("").to_string();
+    Some(Push { repo, branch, sha, before, message, pusher, changed })
 }
 
 /// Glob match: `*` within a path segment, `**` across segments; a plain path matches everything under it.
@@ -527,6 +530,42 @@ pub fn push_touches(watch: &[String], changed: Option<&[String]>) -> bool {
         None => true,
         Some(files) => files.iter().any(|f| watch.iter().any(|w| path_matches(w, f))),
     }
+}
+
+/// A branch's head commit and its message, as the provider has it now.
+pub async fn branch_head(p: &Provider, repo: &str, branch: &str) -> Result<(String, String)> {
+    let path = match p.kind {
+        Kind::Gitlab => format!("/projects/{}/repository/branches/{}", util::urlencode(repo), util::urlencode(branch)),
+        // Slashes stay (GitHub and Forgejo take them raw); `#` or `%` would change the address.
+        _ => format!("/repos/{repo}/branches/{}", branch.split('/').map(util::urlencode).collect::<Vec<_>>().join("/")),
+    };
+    let v: Value = send(api(p, Method::GET, &path, &repo_token(p, repo).await?)?).await?.json().await?;
+    let c = &v["commit"];
+    let sha = c["id"].as_str().or(c["sha"].as_str()).filter(|s| is_sha(s)).ok_or_else(|| anyhow!("no commit for {repo} {branch}"))?;
+    Ok((sha.to_string(), c["message"].as_str().or(c["commit"]["message"].as_str()).unwrap_or("").to_string()))
+}
+
+/// Files changed between two commits; None when the provider does not list them all.
+pub async fn changed_files(p: &Provider, repo: &str, from: &str, to: &str) -> Result<Option<Vec<String>>> {
+    if !is_sha(from) || !is_sha(to) {
+        return Ok(None);
+    }
+    let (path, list, keys) = match p.kind {
+        Kind::Gitlab => (format!("/projects/{}/repository/compare?from={from}&to={to}", util::urlencode(repo)), "diffs", ["new_path", "old_path"]),
+        _ => (format!("/repos/{repo}/compare/{from}...{to}"), "files", ["filename", "previous_filename"]),
+    };
+    let v: Value = send(api(p, Method::GET, &path, &repo_token(p, repo).await?)?).await?.json().await?;
+    let Some(files) = v[list].as_array() else { return Ok(None) };
+    // Forgejo lists a file once per commit that touched it, so count each once.
+    let unique: std::collections::BTreeSet<&str> = files.iter().filter_map(|f| f[keys[0]].as_str()).collect();
+    // GitHub lists at most 300 files.
+    if unique.is_empty() || unique.len() >= 300 {
+        return Ok(None);
+    }
+    let mut out: Vec<String> = files.iter().flat_map(|f| keys.iter().filter_map(|k| f[*k].as_str().map(String::from))).collect();
+    out.sort();
+    out.dedup();
+    Ok(Some(out))
 }
 
 /// Create the push webhook on a repository (providers without app-level webhooks).

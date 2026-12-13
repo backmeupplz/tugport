@@ -200,7 +200,7 @@ A deploy record looks like `{id, service_id, status, trigger, actor, ref, commit
 | POST / GET | `/api/hooks/deploy/{token}?ref=` | Deploys the service, at `ref` (a branch, tag or commit) when given. |
 | POST / GET | `/api/deploy/{token}` and `/api/compose/deploy/{token}` | The same, at Easypanel's paths, so migrated webhooks keep working. GitHub push events sent there only deploy pushes to the service's branch, and deploy the branch itself, since such bodies are not signed. |
 | POST | `/api/nodes/join` | Called by `tugport install --join` on a new server; the one-time token is the credential. |
-| POST | `/api/hooks/git/{provider}` | Push events. The signature is checked; watch paths and `[skip deploy]` are honored. |
+| POST | `/api/hooks/git/{provider}` | Push events. The signature is checked; watch paths and `[skip deploy]` are honored. A push whose webhook never arrives (the host gave up on a slow answer) is deployed within about four minutes, when Tugport finds the branch moved. |
 
 ## Git providers
 

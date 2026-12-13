@@ -5,7 +5,7 @@ mod console;
 mod databases;
 pub(crate) mod deploys;
 mod git;
-mod hooks;
+pub(crate) mod hooks;
 mod nodes;
 mod observe;
 mod projects;

@@ -42,7 +42,7 @@ impl Deployer {
     pub fn set_busy(&self, service_id: &str, busy: bool) {
         let mut queues = util::lock(&self.queues);
         if busy {
-            queues.insert(service_id.into(), Queue { running: Some(("held".into(), CancellationToken::new())), waiting: None });
+            queues.insert(service_id.into(), Queue { running: Some(("held".into(), CancellationToken::new())), ..Default::default() });
         } else {
             queues.remove(service_id);
         }
@@ -53,6 +53,10 @@ impl Deployer {
 struct Queue {
     running: Option<(String, CancellationToken)>,
     waiting: Option<String>,
+    /// A reschedule gave way to a deploy queued with it: one runs after the queue if none of
+    /// them puts a version live (which places the service anew). ponytail: lost if Tugport
+    /// restarts meanwhile; the service then waits for its server or its next deploy.
+    owed: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -154,24 +158,31 @@ fn transition(app: &App, s: &Service, d: &str, status: &str, error: Option<&str>
 /// Queue a deploy. With the cancel policy a running deploy is cancelled; either way
 /// only the newest waiting deploy is kept.
 pub fn enqueue(app: &AppState, s: &Service, req: Request) -> Result<String> {
-    let id = util::id();
-    app.db.exec(
-        "INSERT INTO deploys (id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, created_at, no_cache) VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![id, s.id, req.trigger, req.actor, req.git_ref, req.commit_sha, req.commit_message, req.image, util::now(), req.no_cache],
-    )?;
-    announce(app, s, &id, "queued");
+    let id = insert(app, s, &req)?;
     let policy = s.spec.deploy_policy.unwrap_or(app.settings().deploy_policy);
     let mut queues = util::lock(&app.deployer.queues);
     let q = queues.entry(s.id.clone()).or_default();
     // While a reload drains, deploys wait for the next process: the exec would cut them off.
     if q.running.is_some() || crate::handoff::draining() {
+        // A reschedule only places the service anew, which any deploy does: it neither cancels
+        // a deploy (a push still building) nor replaces one waiting, and runs whatever is live then.
+        let yields = req.trigger == "reschedule";
+        let rescheduling = |d: &str| get(app, d).ok().flatten().is_some_and(|d| d.trigger == "reschedule");
+        if yields && q.waiting.is_some() {
+            q.owed = true;
+            transition(app, s, &id, "superseded", Some("another deploy was already queued"));
+            return Ok(id);
+        }
         if let Some((running, token)) = &q.running
             && policy == DeployPolicy::Cancel
+            && !yields
         {
             tracing::info!("deploy {id} cancels running deploy {running}");
+            q.owed |= rescheduling(running);
             token.cancel();
         }
         if let Some(old) = q.waiting.replace(id.clone()) {
+            q.owed |= rescheduling(&old);
             transition(app, s, &old, "superseded", Some("a newer deploy was queued"));
         }
         return Ok(id);
@@ -180,6 +191,17 @@ pub fn enqueue(app: &AppState, s: &Service, req: Request) -> Result<String> {
     q.running = Some((id.clone(), token.clone()));
     drop(queues);
     tokio::spawn(worker(app.clone(), s.id.clone(), id.clone(), token));
+    Ok(id)
+}
+
+/// Save a queued deploy and tell the service's watchers.
+fn insert(app: &App, s: &Service, req: &Request) -> Result<String> {
+    let id = util::id();
+    app.db.exec(
+        "INSERT INTO deploys (id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, created_at, no_cache) VALUES (?1, ?2, 'queued', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![id, s.id, req.trigger, req.actor, req.git_ref, req.commit_sha, req.commit_message, req.image, util::now(), req.no_cache],
+    )?;
+    announce(app, s, &id, "queued");
     Ok(id)
 }
 
@@ -204,6 +226,7 @@ pub fn cancel(app: &App, deploy_id: &str) -> bool {
 pub fn cancel_all(app: &App, service_id: &str) {
     let mut queues = util::lock(&app.deployer.queues);
     if let Some(q) = queues.get_mut(service_id) {
+        q.owed = false;
         if let Some(w) = q.waiting.take() {
             set_status(app, &w, "cancelled", None);
         }
@@ -233,7 +256,7 @@ async fn worker(app: AppState, service_id: String, mut deploy_id: String, mut to
         run(&app, &service_id, &deploy_id, token.clone()).await;
         let mut queues = util::lock(&app.deployer.queues);
         let q = queues.entry(service_id.clone()).or_default();
-        match q.waiting.take() {
+        match next_after(&app, q, &service_id, &deploy_id) {
             Some(next) => {
                 token = CancellationToken::new();
                 q.running = Some((next.clone(), token.clone()));
@@ -245,6 +268,23 @@ async fn worker(app: AppState, service_id: String, mut deploy_id: String, mut to
             }
         }
     }
+}
+
+/// What a queue runs after `ran`: the deploy waiting, else the reschedule it owes when none of
+/// its deploys went live.
+fn next_after(app: &App, q: &mut Queue, service_id: &str, ran: &str) -> Option<String> {
+    q.owed &= runtime::live_deploy(app, service_id).as_deref() != Some(ran);
+    if let Some(next) = q.waiting.take() {
+        return Some(next);
+    }
+    // Like `nodes::reschedule`: nothing starts a stopped service, and nothing live means nothing to move.
+    if !std::mem::take(&mut q.owed) || crate::nodes::stopped(app, service_id) {
+        return None;
+    }
+    let image = runtime::live_image(app, service_id)?;
+    let s = store::service(app, service_id).ok().flatten()?;
+    let req = Request { trigger: "reschedule".into(), image: Some(image), ..Default::default() };
+    insert(app, &s, &req).inspect_err(|e| tracing::error!("queueing a reschedule of {}/{}: {e:#}", s.project, s.name)).ok()
 }
 
 /// Writes a deploy's log to disk and streams it to watchers, with secrets masked.
@@ -306,6 +346,11 @@ async fn run(app: &AppState, service_id: &str, deploy_id: &str, token: Cancellat
     let Ok(Some(s)) = store::service(app, service_id) else { return };
     let Ok(Some(d)) = get(app, deploy_id) else { return };
     if FINAL.contains(&d.status.as_str()) {
+        return;
+    }
+    // A reschedule only moves a running service: one stopped or put to sleep while it waited stays put.
+    if d.trigger == "reschedule" && crate::nodes::stopped(app, service_id) {
+        transition(app, &s, deploy_id, "cancelled", Some("the service was stopped"));
         return;
     }
     let log = DeployLog::new(app, &s, deploy_id);
@@ -428,7 +473,7 @@ async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn:
     if s.kind == "compose" {
         return crate::compose::deploy(app, s, d, log, turn).await;
     }
-    let image = match (&d.image, &s.spec.source) {
+    let image = match (&requested_image(app, d), &s.spec.source) {
         (Some(image), _) => {
             let what = match d.trigger.as_str() {
                 "rollback" => "Rolling back to",
@@ -452,6 +497,12 @@ async fn execute(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, turn:
     app.db.exec("UPDATE deploys SET image = ?1 WHERE id = ?2", params![image, d.id])?;
     transition(app, s, &d.id, "deploying", None);
     rollout(app, s, &d.id, &image, log, turn).await
+}
+
+/// The image a deploy asked for. A reschedule's is the one live when it runs: a deploy it waited
+/// for may have put a newer one live since it was queued.
+fn requested_image(app: &App, d: &Deploy) -> Option<String> {
+    if d.trigger == "reschedule" { runtime::live_image(app, &d.service_id).or_else(|| d.image.clone()) } else { d.image.clone() }
 }
 
 fn health_timeout(s: &Service) -> Duration {
@@ -729,7 +780,7 @@ pub fn previous_images(app: &App, service_id: &str, limit: u32) -> Result<Vec<(S
 const RETRIED: &[&str] = &["push", "webhook", "manual", "api", "agent", "rollback", "autoupdate", "reschedule"];
 
 /// Deploys left mid-way by a crash or restart: mark them failed, and queue each again once (a
-/// copy, unless a newer deploy of its service is queued, running or done, or it is itself a retry, so a deploy that
+/// copy, unless a newer deploy of its service (not a reschedule, which gives way) is queued, running or done, or it is itself a retry, so a deploy that
 /// takes Tugport down can't loop). Queued ones never started (a reload queues the deploys asked
 /// for while it drains): all but the newest per service are superseded, and `resume_queued`
 /// starts that one.
@@ -738,7 +789,7 @@ pub fn recover_interrupted(app: &App) -> Result<()> {
     let cut: Vec<(String, String)> = app.db.rows(
         "SELECT id, trigger FROM deploys d WHERE status IN ('building', 'deploying') AND retry_of IS NULL AND NOT EXISTS (
            SELECT 1 FROM deploys n WHERE n.service_id = d.service_id AND n.status NOT IN ('cancelled', 'superseded')
-             AND (n.created_at > d.created_at OR (n.created_at = d.created_at AND n.rowid > d.rowid)))",
+             AND n.trigger != 'reschedule' AND (n.created_at > d.created_at OR (n.created_at = d.created_at AND n.rowid > d.rowid)))",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -779,7 +830,7 @@ pub fn resume_queued(app: &AppState) -> Result<()> {
     let queued: Vec<(String, String)> = app.db.rows("SELECT id, service_id FROM deploys WHERE status = 'queued'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
     for (id, service_id) in queued {
         let token = CancellationToken::new();
-        util::lock(&app.deployer.queues).insert(service_id.clone(), Queue { running: Some((id.clone(), token.clone())), waiting: None });
+        util::lock(&app.deployer.queues).insert(service_id.clone(), Queue { running: Some((id.clone(), token.clone())), ..Default::default() });
         tokio::spawn(worker(app.clone(), service_id, id, token));
     }
     Ok(())
@@ -818,13 +869,15 @@ mod tests {
         .unwrap();
         let app = crate::app::App::new(paths, db, crate::crypto::Keyring::new(&[7; 32]), docker, selflog, 1).unwrap();
         app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
-        for s in ["s", "t", "u", "v", "w", "x", "y", "z"] {
+        for s in ["r", "s", "t", "u", "v", "w", "x", "y", "z"] {
             app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?1, 'app', '{}', 0, 0)", [s]).unwrap();
         }
-        // s: a deploy queued during the drain is newer than the cut one. t: a cut push. u: a cut
+        // r: a reschedule queued behind a cut push gives way to its retry. s: a deploy queued during the drain is newer than the cut one. t: a cut push. u: a cut
         // retry. v: a cut replica deploy. w: a cut reschedule. x: the newer deploy was cancelled. y: a
         // same-second deploy saved after the cut one is newer. z: the newer deploy failed.
         for (id, s, status, trigger, at, retry_of) in [
+            ("pushing", "r", "building", "push", 1, None),
+            ("behind", "r", "queued", "reschedule", 2, None),
             ("cut", "s", "building", "push", 1, None),
             ("older", "s", "queued", "push", 2, None),
             ("newest", "s", "queued", "push", 3, None),
@@ -868,14 +921,106 @@ mod tests {
         let [w] = &retries("moved")[..] else { panic!("the cut reschedule is queued again once") };
         assert_eq!(w.image.as_deref(), Some("built:1"), "a reschedule keeps its image");
         assert_eq!(retries("kept").len(), 1, "a cancelled newer deploy doesn't count");
+        assert_eq!(retries("pushing").len(), 1, "a reschedule behind it doesn't count");
+        assert_eq!(status("behind"), "superseded", "the retried push places the service anew");
         // Once: a second restart retries neither the originals nor anything else.
         recover_interrupted(&app).unwrap();
-        assert_eq!(app.db.row("SELECT COUNT(*) FROM deploys WHERE retry_of IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), Some(4));
+        assert_eq!(app.db.row("SELECT COUNT(*) FROM deploys WHERE retry_of IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), Some(5));
         resume_queued(&app).unwrap();
         let queues = util::lock(&app.deployer.queues);
         let mut started: Vec<_> = queues.keys().cloned().collect();
         started.sort();
-        assert_eq!(started, ["s", "t", "w", "x", "y"], "the newest queued deploy of each service starts");
+        assert_eq!(started, ["r", "s", "t", "w", "x", "y"], "the newest queued deploy of each service starts");
+    }
+
+    /// A reschedule queued behind a running deploy (a push still building) neither cancels it,
+    /// even under the default cancel policy, nor replaces a deploy waiting behind it, and deploys
+    /// the image that is live when it runs, not the one live when it was queued.
+    #[tokio::test]
+    async fn a_reschedule_waits_for_a_deploy_under_way() {
+        let app = App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('old', 's', 'live', 'push', 'web:1', 0)", []).unwrap();
+        runtime::set_live_deploy(&app, "s", "old").unwrap();
+        let s = store::service(&app, "s").unwrap().unwrap();
+        assert_eq!(s.spec.deploy_policy.unwrap_or(app.settings().deploy_policy), DeployPolicy::Cancel);
+        let reschedule = || enqueue(&app, &s, Request { trigger: "reschedule".into(), image: runtime::live_image(&app, "s"), ..Default::default() }).unwrap();
+        app.deployer.set_busy("s", true);
+        let token = util::lock(&app.deployer.queues)["s"].running.clone().unwrap().1;
+
+        let moved = reschedule();
+        assert!(!token.is_cancelled(), "the running deploy goes on");
+        assert_eq!(util::lock(&app.deployer.queues)["s"].waiting.as_deref(), Some(moved.as_str()), "it waits its turn");
+
+        // The push goes live meanwhile: the reschedule deploys it, not the image it was queued with.
+        app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES ('new', 's', 'live', 'push', 'web:2', 1)", []).unwrap();
+        runtime::set_live_deploy(&app, "s", "new").unwrap();
+        let d = get(&app, &moved).unwrap().unwrap();
+        assert_eq!(d.image.as_deref(), Some("web:1"));
+        assert_eq!(requested_image(&app, &d).as_deref(), Some("web:2"));
+
+        // A deploy already waiting places the service anew itself: a reschedule doesn't replace it.
+        util::lock(&app.deployer.queues).get_mut("s").unwrap().waiting = Some("pushed".into());
+        let late = reschedule();
+        assert!(!token.is_cancelled());
+        assert_eq!(util::lock(&app.deployer.queues)["s"].waiting.as_deref(), Some("pushed"), "the waiting deploy stays");
+        assert_eq!(get(&app, &late).unwrap().unwrap().status, "superseded");
+        assert!(util::lock(&app.deployer.queues)["s"].owed, "it is owed");
+
+        // A newer deploy that cancels a running reschedule owes one too.
+        util::lock(&app.deployer.queues).insert("s".into(), Queue { running: Some((moved.clone(), token.clone())), ..Default::default() });
+        enqueue(&app, &s, Request { trigger: "push".into(), ..Default::default() }).unwrap();
+        assert!(token.is_cancelled());
+        assert!(util::lock(&app.deployer.queues)["s"].owed);
+
+        // So does one that replaces a waiting reschedule.
+        app.deployer.set_busy("s", true);
+        let waiting = reschedule();
+        enqueue(&app, &s, Request { trigger: "push".into(), ..Default::default() }).unwrap();
+        assert_eq!(get(&app, &waiting).unwrap().unwrap().status, "superseded");
+        assert!(util::lock(&app.deployer.queues)["s"].owed);
+
+        // A reschedule that waited while the service was stopped leaves it stopped.
+        app.db.set_state("stopped:s", "1").unwrap();
+        let stopped = insert(&app, &s, &Request { trigger: "reschedule".into(), ..Default::default() }).unwrap();
+        run(&app, "s", &stopped, CancellationToken::new()).await;
+        assert_eq!(get(&app, &stopped).unwrap().unwrap().status, "cancelled");
+        app.deployer.set_busy("s", false);
+    }
+
+    /// A queue owing a reschedule runs one when its deploys put nothing live, and only then.
+    #[tokio::test]
+    async fn an_owed_reschedule_runs_when_nothing_went_live() {
+        let app = App::test();
+        app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
+        for s in ["s", "t"] {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?1, 'app', '{}', 0, 0)", [s]).unwrap();
+        }
+        // s: the deploy it gave way to failed. t: it went live.
+        for (id, s, status) in [("old", "s", "live"), ("failed", "s", "failed"), ("pushed", "t", "live")] {
+            app.db.exec("INSERT INTO deploys (id, service_id, status, trigger, image, created_at) VALUES (?1, ?2, ?3, 'push', 'web:1', 0)", [id, s, status]).unwrap();
+        }
+        runtime::set_live_deploy(&app, "s", "old").unwrap();
+        runtime::set_live_deploy(&app, "t", "pushed").unwrap();
+        let owing = || Queue { owed: true, ..Default::default() };
+        let mut q = owing();
+        let next = next_after(&app, &mut q, "s", "failed").expect("the failed deploy left it where it was");
+        let d = get(&app, &next).unwrap().unwrap();
+        assert_eq!((d.trigger.as_str(), d.status.as_str(), d.image.as_deref()), ("reschedule", "queued", Some("web:1")));
+        assert!(!q.owed && next_after(&app, &mut q, "s", &next).is_none(), "owed once");
+        assert_eq!(next_after(&app, &mut owing(), "t", "pushed"), None, "the live deploy placed it anew");
+        // A deploy waiting runs first; the debt stays for after it.
+        let mut q = Queue { waiting: Some("w".into()), ..owing() };
+        assert_eq!(next_after(&app, &mut q, "s", "failed").as_deref(), Some("w"));
+        assert!(q.owed);
+        // Nothing starts a stopped service, and nothing is owed once its deploys are all cancelled.
+        app.db.set_state("stopped:s", "1").unwrap();
+        assert_eq!(next_after(&app, &mut owing(), "s", "failed"), None);
+        app.db.del_state("stopped:s").unwrap();
+        util::lock(&app.deployer.queues).insert("s".into(), owing());
+        cancel_all(&app, "s");
+        assert!(!util::lock(&app.deployer.queues)["s"].owed);
     }
 
     /// A Compose cancel mid-`up` removes the containers Docker finishes creating after its first

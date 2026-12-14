@@ -171,9 +171,9 @@ Domain `options` contains:
 - **With `no_cache: true`:** the build skips the layer cache and pulls its base images again (BuildKit cache mounts are kept). The panel's "Redeploy without cache" button sends it.
 - **Without `wait`:** returns `{deploy_id, status: "queued"}` straight away.
 - **With `wait: true`:** blocks until the deploy finishes and returns `{deploy, log_tail}`. A deploy finishes once the new version serves; the old one drains (`rollout.drain_s`, start-first services with a domain) and is removed in the background.
-  - **During a reload of Tugport:** it returns 503 "try again in a few seconds". A reload that starts mid-wait makes it return early, with the deploy still `queued` or `building`; the restarted Tugport starts the newest queued deploy of each service.
+  - **During a reload of Tugport:** it returns 503 "try again in a few seconds". A reload that starts mid-wait makes it return early, with the deploy still `queued` or `building`; the restarted Tugport starts the newest queued deploy of each service. A deploy the restart (or a crash) cut off mid-way ends `failed` and, unless a newer deploy of its service exists, is queued again once as a copy with `retry_of` naming it (a newer cancelled or superseded deploy doesn't count); its error names the copy. The copy deploys the commit the cut deploy had resolved, if it got that far, not a newer branch head. Only `manual`, `api`, `agent`, `push`, `webhook`, `rollback`, `autoupdate` and `reschedule` deploys are retried this way, and a retry that is cut off too is not retried again.
 
-A deploy record looks like `{id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, error, created_at, started_at, finished_at, no_cache}`:
+A deploy record looks like `{id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, error, created_at, started_at, finished_at, no_cache, retry_of}`:
 - `status` is `queued`, `building`, `deploying`, `live`, `failed`, `cancelled` or `superseded`.
 - `trigger` is `manual`, `api`, `agent`, `push`, `webhook`, `rollback`, `autoupdate`, `migration`, `reschedule` (its server went away), `drain` (its server is being removed), `replica` or `replication`.
 

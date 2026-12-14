@@ -73,9 +73,11 @@ pub struct Deploy {
     pub finished_at: Option<i64>,
     /// Built with no layer cache and freshly pulled base images.
     pub no_cache: bool,
+    /// The deploy a Tugport restart cut off, which this one runs again.
+    pub retry_of: Option<String>,
 }
 
-const SELECT: &str = "SELECT id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, error, created_at, started_at, finished_at, no_cache FROM deploys";
+const SELECT: &str = "SELECT id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, error, created_at, started_at, finished_at, no_cache, retry_of FROM deploys";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Deploy> {
     Ok(Deploy {
@@ -93,6 +95,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Deploy> {
         started_at: r.get(11)?,
         finished_at: r.get(12)?,
         no_cache: r.get(13)?,
+        retry_of: r.get(14)?,
     })
 }
 
@@ -720,13 +723,45 @@ pub fn previous_images(app: &App, service_id: &str, limit: u32) -> Result<Vec<(S
     )?)
 }
 
-/// Deploys left mid-way by a crash or restart: mark them failed. Queued ones never started
-/// (a reload queues the deploys asked for while it drains): all but the newest per service are
-/// superseded, and `resume_queued` starts that one.
+/// Triggers whose cut-off deploy is queued again. Replica, drain and migration deploys have their
+/// own restart handling, which a second deploy would race; a cut `replication` deploy waits for
+/// the service's next deploy.
+const RETRIED: &[&str] = &["push", "webhook", "manual", "api", "agent", "rollback", "autoupdate", "reschedule"];
+
+/// Deploys left mid-way by a crash or restart: mark them failed, and queue each again once (a
+/// copy, unless a newer deploy of its service is queued, running or done, or it is itself a retry, so a deploy that
+/// takes Tugport down can't loop). Queued ones never started (a reload queues the deploys asked
+/// for while it drains): all but the newest per service are superseded, and `resume_queued`
+/// starts that one.
 pub fn recover_interrupted(app: &App) -> Result<()> {
+    let now = util::now();
+    let cut: Vec<(String, String)> = app.db.rows(
+        "SELECT id, trigger FROM deploys d WHERE status IN ('building', 'deploying') AND retry_of IS NULL AND NOT EXISTS (
+           SELECT 1 FROM deploys n WHERE n.service_id = d.service_id AND n.status NOT IN ('cancelled', 'superseded')
+             AND (n.created_at > d.created_at OR (n.created_at = d.created_at AND n.rowid > d.rowid)))",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (old, trigger) in cut.iter().filter(|(_, t)| RETRIED.contains(&t.as_str())) {
+        let id = util::id();
+        // The image column holds what the cut deploy built or pulled: only rollbacks and reschedules asked for it.
+        let mut conn = app.db.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO deploys (id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, created_at, no_cache, retry_of)
+             SELECT ?1, service_id, 'queued', trigger, actor, ref, commit_sha, commit_message, CASE WHEN trigger IN ('rollback', 'reschedule') THEN image END, ?2, no_cache, id FROM deploys WHERE id = ?3",
+            params![id, now, old],
+        )?;
+        tx.execute(
+            "UPDATE deploys SET status = 'failed', error = ?1, finished_at = ?2 WHERE id = ?3",
+            params![format!("Tugport restarted during this deploy; queued again as {id}"), now, old],
+        )?;
+        tx.commit()?;
+        tracing::info!("queued {trigger} deploy {old} again as {id}: Tugport restarted during it");
+    }
     app.db.exec(
         "UPDATE deploys SET status = 'failed', error = 'Tugport restarted during this deploy', finished_at = ?1 WHERE status IN ('building', 'deploying')",
-        [util::now()],
+        [now],
     )?;
     let queued: Vec<(String, String)> =
         app.db.rows("SELECT id, service_id FROM deploys WHERE status = 'queued' ORDER BY created_at, rowid", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -759,7 +794,7 @@ mod tests {
         let mut d = Deploy {
             id: "d".into(), service_id: "s".into(), status: "live".into(), trigger: "push".into(), actor: None, git_ref: None,
             commit_sha: Some("0123456789abcdef".into()), commit_message: Some("fix it\nbody".into()), image: None, error: None,
-            created_at: 0, started_at: None, finished_at: None, no_cache: false,
+            created_at: 0, started_at: None, finished_at: None, no_cache: false, retry_of: None,
         };
         assert_eq!(summary(&d), "0123456 fix it");
         d.commit_sha = Some("ééééé".into());
@@ -768,7 +803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_fails_cut_deploys_and_keeps_the_newest_queued_one() {
+    async fn a_restart_queues_cut_deploys_again_once_and_keeps_the_newest_queued_one() {
         let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
@@ -783,18 +818,64 @@ mod tests {
         .unwrap();
         let app = crate::app::App::new(paths, db, crate::crypto::Keyring::new(&[7; 32]), docker, selflog, 1).unwrap();
         app.db.exec("INSERT INTO projects (id, name, created_at) VALUES ('p', 'shop', 0)", []).unwrap();
-        app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES ('s', 'p', 'web', 'app', '{}', 0, 0)", []).unwrap();
-        for (id, status, at) in [("cut", "building", 1), ("older", "queued", 2), ("newest", "queued", 3)] {
+        for s in ["s", "t", "u", "v", "w", "x", "y", "z"] {
+            app.db.exec("INSERT INTO services (id, project_id, name, kind, spec, created_at, updated_at) VALUES (?1, 'p', ?1, 'app', '{}', 0, 0)", [s]).unwrap();
+        }
+        // s: a deploy queued during the drain is newer than the cut one. t: a cut push. u: a cut
+        // retry. v: a cut replica deploy. w: a cut reschedule. x: the newer deploy was cancelled. y: a
+        // same-second deploy saved after the cut one is newer. z: the newer deploy failed.
+        for (id, s, status, trigger, at, retry_of) in [
+            ("cut", "s", "building", "push", 1, None),
+            ("older", "s", "queued", "push", 2, None),
+            ("newest", "s", "queued", "push", 3, None),
+            ("done", "t", "live", "manual", 5, None),
+            ("pushed", "t", "deploying", "push", 5, None),
+            ("first", "u", "failed", "push", 1, None),
+            ("again", "u", "building", "push", 2, Some("first")),
+            ("copy", "v", "building", "replica", 1, None),
+            ("moved", "w", "deploying", "reschedule", 1, None),
+            ("kept", "x", "building", "push", 1, None),
+            ("dropped", "x", "cancelled", "push", 2, None),
+            ("cut2", "y", "building", "push", 4, None),
+            ("later", "y", "queued", "push", 4, None),
+            ("stale", "z", "building", "push", 1, None),
+            ("broke", "z", "failed", "push", 2, None),
+        ] {
             app.db
-                .exec("INSERT INTO deploys (id, service_id, status, trigger, created_at) VALUES (?1, 's', ?2, 'push', ?3)", params![id, status, at])
+                .exec(
+                    "INSERT INTO deploys (id, service_id, status, trigger, actor, ref, commit_sha, commit_message, image, created_at, no_cache, retry_of)
+                     VALUES (?1, ?2, ?3, ?4, 'nikita', 'main', 'abc', 'fix it', 'built:1', ?5, 1, ?6)",
+                    params![id, s, status, trigger, at, retry_of],
+                )
                 .unwrap();
         }
         recover_interrupted(&app).unwrap();
-        resume_queued(&app).unwrap();
         let status = |id: &str| get(&app, id).unwrap().unwrap().status;
+        let retries = |id: &str| app.db.rows(&format!("{SELECT} WHERE retry_of = ?1"), [id], row).unwrap();
         assert_eq!(status("cut"), "failed");
         assert_eq!(status("older"), "superseded");
-        assert!(util::lock(&app.deployer.queues).contains_key("s"), "the newest queued deploy starts");
+        assert_eq!(status("newest"), "queued");
+        for id in ["cut", "again", "copy", "cut2", "stale"] {
+            assert_eq!(status(id), "failed");
+            assert!(retries(id).is_empty(), "{id} is not queued again");
+        }
+        let [t] = &retries("pushed")[..] else { panic!("the cut push is queued again once") };
+        assert_eq!(t.retry_of.as_deref(), Some("pushed"));
+        assert_eq!((t.status.as_str(), t.trigger.as_str(), t.actor.as_deref(), t.git_ref.as_deref()), ("queued", "push", Some("nikita"), Some("main")));
+        assert_eq!((t.commit_sha.as_deref(), t.commit_message.as_deref(), t.image.as_deref(), t.no_cache), (Some("abc"), Some("fix it"), None, true));
+        let pushed = get(&app, "pushed").unwrap().unwrap();
+        assert_eq!((pushed.status, pushed.error), ("failed".into(), Some(format!("Tugport restarted during this deploy; queued again as {}", t.id))));
+        let [w] = &retries("moved")[..] else { panic!("the cut reschedule is queued again once") };
+        assert_eq!(w.image.as_deref(), Some("built:1"), "a reschedule keeps its image");
+        assert_eq!(retries("kept").len(), 1, "a cancelled newer deploy doesn't count");
+        // Once: a second restart retries neither the originals nor anything else.
+        recover_interrupted(&app).unwrap();
+        assert_eq!(app.db.row("SELECT COUNT(*) FROM deploys WHERE retry_of IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), Some(4));
+        resume_queued(&app).unwrap();
+        let queues = util::lock(&app.deployer.queues);
+        let mut started: Vec<_> = queues.keys().cloned().collect();
+        started.sort();
+        assert_eq!(started, ["s", "t", "w", "x", "y"], "the newest queued deploy of each service starts");
     }
 
     /// A Compose cancel mid-`up` removes the containers Docker finishes creating after its first

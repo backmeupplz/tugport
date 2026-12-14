@@ -147,6 +147,7 @@ export interface Deploy {
   started_at: number | null;
   finished_at: number | null;
   no_cache: boolean;
+  retry_of: string | null;
 }
 export interface Domain {
   id: string;

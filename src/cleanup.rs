@@ -26,7 +26,13 @@ async fn tick(app: AppState) -> Result<()> {
         }
         app.db.set_state("cleanup:last", &util::now().to_string())?;
     }
-    crate::logs::cleanup(&app).context("log cleanup failed")?;
+    // Compress first, so the size cap counts what's on disk. Big files take seconds: off the runtime.
+    tokio::task::spawn_blocking(move || {
+        crate::logs::compress(&app);
+        crate::logs::cleanup(&app)
+    })
+    .await?
+    .context("log cleanup failed")?;
     Ok(())
 }
 

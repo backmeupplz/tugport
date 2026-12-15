@@ -233,7 +233,7 @@ The settings fields are:
 - `acme_email`
 - `deploy_policy`
 - `docker_cleanup: {enabled, interval_hours, build_cache_gb}`: when on, every `interval_hours` (at least 1) removes leftover containers, images no deploy can roll back to and dangling layers, and trims the build cache to `build_cache_gb`; named volumes are never touched
-- `log_cleanup: {enabled, max_gb, max_days}`: when on, deletes the oldest log days beyond `max_gb` or older than `max_days`
+- `log_cleanup: {enabled, max_gb, max_days}`: when on, deletes the oldest log days beyond `max_gb` or older than `max_days`. Log days are zstd-compressed on disk once they have been over for 6 hours, whether this is on or not, and `max_gb` counts the compressed size
 - `trusted_proxies`: ranges (Cloudflare's, a load balancer's) whose X-Forwarded-For names the visitor; apps get it in `X-Real-IP`. When Cloudflare connects to the server itself (from its published ranges, or through the tunnel) entries a client wrote into X-Forwarded-For ahead of the `CF-Connecting-IP` address are ignored, and a request from a Cloudflare Worker on another zone gets Cloudflare's Worker address `2a06:98c0:3600::103`. A Worker can write these headers itself when it reaches the server without passing through your zone, so with Cloudflare's ranges here, serve hosts through Cloudflare's proxy or tunnel rather than DNS-only. Cloudflare's headers from anyone else, such as a load balancer, are ignored
 - `builds: {max_parallel, cpus, memory_mb}` (`max_parallel` applies at once)
 - `alerts: {cpu_percent, memory_percent, disk_percent, gpu_temp_c, for_minutes}`
@@ -246,7 +246,7 @@ The settings fields are:
 | GET | `/api/services/{id}/logs?since&until&q&limit&replica` | `{lines: [{ts, replica, stream, line}]}`. Times are epoch ms; `q` is a case-insensitive substring. Logs from every server are collected in one place, with secret values masked. |
 | GET | `/api/services/{id}/logs/stream` | SSE `line` events with `{ts, replica, stream, line}` |
 | GET | `/api/logs/tugport?limit&level` | `{lines: [{ts, level, target, message}]}` (Tugport's own log) |
-| GET | `/api/logs/usage` | `{total_bytes, services: [{id, bytes}]}` |
+| GET | `/api/logs/usage` | `{total_bytes, services: [{id, bytes}]}`, bytes on disk (days over for 6 hours are compressed) |
 | GET | `/api/requests?route&method&who&status&min_ms&hours&slowest&before&limit` | Owner only. The API request log, kept for 7 days: `{entries: [{id, at, method, route, path, query, status, us, bytes, who, key_id, ip, agent}]}`, newest first (`slowest=true`: slowest first). `at` is epoch ms, `us` the time to the answer's headers in microseconds; `route` is the matched pattern (`/api/services/{id}`), `status` is `5xx`-style or exact, `before` an `id` for the next page. Secret query values are left out. |
 | GET | `/api/requests/summary?hours` | Owner only. Per route over the last `hours` (default 24, at most 168): `{hours, routes: [{method, route, count, errors, p50_ms, p95_ms, p99_ms, max_ms, total_ms}]}`, slowest p95 first; `errors` counts 5xx answers. |
 

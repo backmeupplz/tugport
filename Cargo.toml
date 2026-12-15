@@ -1,6 +1,6 @@
 [package]
 name = "tugport"
-version = "0.1.92"
+version = "0.1.93"
 edition = "2024"
 license = "MIT"
 description = "Self-hosted deploy platform in one binary"
@@ -49,6 +49,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zeroize = "1"
+zstd = { version = "0.13", default-features = false }
 
 # Argon2 is very slow unoptimized, and the auth and migration tests hash passwords
 [profile.dev.package.argon2]

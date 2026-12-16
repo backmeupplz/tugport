@@ -46,10 +46,11 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.arch }}-unknown-linux-musl
-      # Restore the registry and dependency builds of the last release build
+      # Restore the registry and dependency builds that warm-release-cache.yml leaves on main (a tag's run can read
+      # main's caches, not other tags')
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: ${{ matrix.arch }}
+          shared-key: release-${{ matrix.arch }}
       # cargo-zigbuild and zig in a venv the runner's cache keeps, instead of a fresh pip install (~40 s) each release
       - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:

@@ -1,0 +1,45 @@
+name: Warm the release build cache
+
+# A release build (release.yml) runs on a tag, and a tag's run can restore caches saved on main but not another
+# tag's, so every release used to compile all its dependencies from scratch (~12 of the ~22 min on the home PC).
+# This builds them on main whenever they change, with the same runner label, toolchain and cache keys, so the next
+# tag's build restores them. Only dependencies are kept (rust-cache drops the workspace crate).
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, Cargo.toml, .forgejo/workflows/release.yml, .forgejo/workflows/warm-release-cache.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: linux-fast
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: release-${{ matrix.arch }}
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/zig-venv
+          key: zig-venv-${{ runner.os }}-cargo-zigbuild-0.23.4-ziglang-0.16.0
+      - name: cargo-zigbuild and zig
+        run: |
+          [ -x ~/zig-venv/bin/cargo-zigbuild ] || { python3 -m venv ~/zig-venv && ~/zig-venv/bin/pip install -q cargo-zigbuild==0.23.4 ziglang==0.16.0; }
+          echo ~/zig-venv/bin >> "$GITHUB_PATH"
+      # The panel is embedded at compile time but isn't a dependency, so a placeholder does
+      - name: Build the release dependencies
+        run: |
+          mkdir -p web/dist && echo '<!doctype html><title>Tugport</title>' > web/dist/index.html
+          cargo zigbuild --locked --release --target ${{ matrix.arch }}-unknown-linux-musl

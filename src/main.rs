@@ -98,6 +98,7 @@ fn main() -> Result<()> {
     // One TLS provider for every command that talks HTTPS (panel, node, client, joins).
     // Required: rustls has both ring and aws-lc-rs (the proxy's post-quantum TLS), so without it builder() calls in
     // hyper-rustls/instant-acme panic.
+    #[allow(deprecated, reason = "ring has no post-quantum groups; only the proxy's hosted-site TLS needs them, and it uses aws-lc-rs")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     match cli.cmd {

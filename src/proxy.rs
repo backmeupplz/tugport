@@ -461,21 +461,35 @@ pub async fn watch(app: AppState) {
     }
 }
 
-/// Hosted sites' TLS, on aws-lc-rs because ring has no ML-KEM (the rest of the binary stays on ring). It offers the
-/// post-quantum hybrid X25519MLKEM768 plus X25519 and the NIST curves for older clients. A TLS 1.3 server takes the
-/// first group in the client's list it supports, so every client that ranks the hybrid first (current browsers,
-/// OpenSSL 3.5+, Go 1.24+) gets it.
-fn tls_config(certs: Arc<dyn rustls::server::ResolvesServerCert>) -> Result<rustls::ServerConfig> {
-    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(certs);
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(cfg)
+/// Hosted sites' TLS, on aws-lc-rs because ring has no ML-KEM (the rest of the binary stays on ring). The server prefers
+/// the post-quantum hybrid X25519MLKEM768, then X25519, then the NIST curves for older clients. rustls (0.23.49+)
+/// ignores the order of `kx_groups` and ranks the groups a client offers itself: post-quantum, then P-384, then X25519
+/// and P-256. So a classical client offering X25519 and P-384 would get P-384, often after a HelloRetryRequest. The
+/// first config therefore has only the hybrid and X25519, and [`tls_for`] gives it to every client that offers either;
+/// the second has all of aws-lc-rs's default groups, for clients with neither.
+fn tls_configs(certs: Arc<dyn ResolvesServerCert>) -> Result<[Arc<rustls::ServerConfig>; 2]> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let config = |kx_groups| -> Result<_> {
+        let provider = rustls::crypto::CryptoProvider { kx_groups, ..default_provider() };
+        let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(certs.clone());
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Arc::new(cfg))
+    };
+    Ok([config(vec![kx_group::X25519MLKEM768, kx_group::X25519])?, config(default_provider().kx_groups)?])
+}
+
+/// The config of [`tls_configs`] for this client.
+fn tls_for(configs: &[Arc<rustls::ServerConfig>; 2], hello: &ClientHello) -> Arc<rustls::ServerConfig> {
+    use rustls::NamedGroup::{X25519, X25519MLKEM768};
+    let x25519 = hello.named_groups().unwrap_or_default().iter().any(|g| matches!(g, X25519 | X25519MLKEM768));
+    configs[usize::from(!x25519)].clone()
 }
 
 pub async fn serve(app: AppState, http_port: u16, https_port: u16) -> Result<()> {
-    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config(Arc::new(Resolver(app.clone())))?));
+    let tls = Arc::new(tls_configs(Arc::new(Resolver(app.clone())))?);
     let (http_key, https_key) = (format!("proxy:{http_port}"), format!("proxy:{https_port}"));
     let (http, https) = tokio::try_join!(crate::handoff::listener(&http_key, bind(http_port)), crate::handoff::listener(&https_key, bind(https_port)))?;
     tracing::info!("proxy listening on :{http_port} and :{https_port}");
@@ -492,7 +506,11 @@ pub async fn serve(app: AppState, http_port: u16, https_port: u16) -> Result<()>
             // Once accepting stops, a handshake gets the same moment as a first request, so a
             // client that never sends its hello can't hold up the exec.
             let handshake = tokio::select! {
-                r = tokio::time::timeout(Duration::from_secs(10), tls.accept(stream)) => r,
+                r = tokio::time::timeout(Duration::from_secs(10), async {
+                    let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
+                    let cfg = tls_for(&tls, &start.client_hello());
+                    start.into_stream(cfg).await
+                }) => r,
                 _ = async { crate::handoff::stopped().await; tokio::time::sleep(Duration::from_secs(1)).await } => return,
             };
             if let Ok(Ok(s)) = handshake {
@@ -1002,42 +1020,61 @@ mod tests {
 
     #[test]
     fn tls_negotiates_post_quantum_and_keeps_x25519() {
-        use rustls::NamedGroup;
-        use rustls::crypto::{aws_lc_rs, ring};
+        use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group::{SECP256R1, SECP384R1, X25519 as X}};
         let cert = rcgen::generate_simple_self_signed(vec!["site.test".into()]).unwrap();
         // Signed with a ring key, as the proxy's Resolver serves them
         let key = Arc::new(rustls::sign::SingleCertAndKey::from(certified_key(&cert.cert.pem(), &cert.signing_key.serialize_pem()).unwrap()));
+        let configs = tls_configs(key).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let p256_only = rustls::crypto::CryptoProvider { kx_groups: vec![ring::kx_group::SECP256R1], ..ring::default_provider() };
+        // A classical client offers only these groups, in this order, with a key share for the first
+        let classical = |groups: &[&'static dyn rustls::crypto::SupportedKxGroup]| rustls::crypto::CryptoProvider { kx_groups: groups.to_vec(), ..default_provider() };
         let (tls13, tls12): (&[_], &[_]) = (&[&rustls::version::TLS13], &[&rustls::version::TLS12]);
-        // A client offering both groups gets the hybrid; older clients (X25519, P-256 only, TLS 1.2) still connect
-        for (client_provider, versions, want) in [
-            (aws_lc_rs::default_provider(), tls13, NamedGroup::X25519MLKEM768),
-            (ring::default_provider(), tls13, NamedGroup::X25519),
-            (p256_only, tls13, NamedGroup::secp256r1),
-            (ring::default_provider(), tls12, NamedGroup::X25519),
+        // A client offering the hybrid gets it; classical clients get X25519 whatever their order (a HelloRetryRequest,
+        // an extra round trip, when their key share is another group); clients without X25519 (P-256 or P-384 only,
+        // TLS 1.2) still connect. Round trips after the ClientHello: one for TLS 1.3, two with a HelloRetryRequest or TLS 1.2.
+        for (client_provider, versions, want, round_trips) in [
+            (default_provider(), tls13, X25519MLKEM768, 1),
+            (classical(&[X, SECP256R1, SECP384R1]), tls13, X25519, 1),
+            (classical(&[SECP384R1, X, SECP256R1]), tls13, X25519, 2),
+            (classical(&[SECP256R1, SECP384R1]), tls13, secp384r1, 2),
+            (classical(&[SECP256R1]), tls13, secp256r1, 1),
+            (classical(&[SECP384R1]), tls13, secp384r1, 1),
+            (classical(&[SECP384R1, X, SECP256R1]), tls12, X25519, 2),
         ] {
-            let server_cfg = tls_config(key.clone()).unwrap();
             let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
                 .with_protocol_versions(versions)
                 .unwrap()
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth();
-            let mut server = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
             let mut client = rustls::ClientConnection::new(Arc::new(client_cfg), "site.test".try_into().unwrap()).unwrap();
+            // The proxy's path: read the ClientHello, then pick the config
+            let mut buf = Vec::new();
+            client.write_tls(&mut buf).unwrap();
+            let mut acceptor = rustls::server::Acceptor::default();
+            acceptor.read_tls(&mut buf.as_slice()).unwrap();
+            let accepted = acceptor.accept().map_err(|(e, _)| e).unwrap().unwrap();
+            let cfg = tls_for(&configs, &accepted.client_hello());
+            let mut server = accepted.into_connection(cfg).map_err(|(e, _)| e).unwrap();
+            let mut trips = 0;
             while client.is_handshaking() || server.is_handshaking() {
-                let mut buf = Vec::new();
-                client.write_tls(&mut buf).unwrap();
-                server.read_tls(&mut buf.as_slice()).unwrap();
-                server.process_new_packets().unwrap();
+                trips += 1;
                 buf.clear();
                 server.write_tls(&mut buf).unwrap();
                 client.read_tls(&mut buf.as_slice()).unwrap();
                 client.process_new_packets().unwrap();
+                buf.clear();
+                client.write_tls(&mut buf).unwrap();
+                if !buf.is_empty() {
+                    server.read_tls(&mut buf.as_slice()).unwrap();
+                    server.process_new_packets().unwrap();
+                }
             }
-            assert_eq!(server.negotiated_key_exchange_group().map(|g| g.name()), Some(want));
-            assert_eq!(server.protocol_version(), Some(versions[0].version));
+            let what = (want, versions[0].version);
+            assert_eq!(server.negotiated_key_exchange_group().map(|g| g.name()), Some(want), "{what:?}");
+            assert_eq!(server.protocol_version(), Some(versions[0].version), "{what:?}");
+            assert_eq!(trips, round_trips, "{what:?}");
         }
     }
 

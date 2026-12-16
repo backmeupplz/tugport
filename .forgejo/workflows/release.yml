@@ -19,8 +19,9 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
     # Both cross-compile on x86_64 Linux with cargo-zigbuild (ring and the bundled SQLite need a musl C toolchain,
-    # which Ubuntu only has for the native arch); there are no arm64 runners here.
-    runs-on: ubuntu-24.04
+    # which Ubuntu only has for the native arch). On linux-fast (the home PC first, Hetzner only if it's busy; see
+    # backmeupplz/ci-fleet): only we push tags or run this by hand, and the build took ~30 min on Hetzner's shared CPU.
+    runs-on: linux-fast
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

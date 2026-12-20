@@ -103,14 +103,7 @@ pub async fn run() -> Result<()> {
         }
     }));
     tokio::spawn(docker_proxy(mesh_ip.clone(), secret));
-    {
-        let app = app.clone();
-        tokio::spawn(async move {
-            if let Err(e) = proxy::serve(app, 80, 443).await {
-                tracing::error!("proxy stopped: {e:#}");
-            }
-        });
-    }
+    proxy::spawn(app.clone(), 80, 443)?;
     let router = Router::new()
         .route("/agent/health", get(health))
         .route("/agent/peers", put(peers))

@@ -488,6 +488,33 @@ fn tls_for(configs: &[Arc<rustls::ServerConfig>; 2], hello: &ClientHello) -> Arc
     configs[usize::from(!x25519)].clone()
 }
 
+/// The runtime that started the proxy: waking a sleeping service (database, Docker) runs there.
+static MAIN: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+/// Serve on a runtime of its own. The main one blocks workers on SQLite fsyncs and log writes,
+/// which take seconds when the disk is busy (#1721), and connections sharing those workers waited.
+/// The runtime lives until the process execs or exits, so connections outlive `serve`, as before.
+pub fn spawn(app: AppState, http_port: u16, https_port: u16) -> Result<()> {
+    on_own_runtime(async move {
+        if let Err(e) = serve(app, http_port, https_port).await {
+            tracing::error!("proxy stopped: {e:#}");
+        }
+    })
+}
+
+fn on_own_runtime(work: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
+    let _ = MAIN.set(tokio::runtime::Handle::current());
+    // Built on its thread: a runtime dropped in async code (a failed spawn) would panic.
+    std::thread::Builder::new().name("proxy".into()).spawn(move || match tokio::runtime::Builder::new_multi_thread().thread_name("proxy").enable_all().build() {
+        Ok(rt) => rt.block_on(async {
+            work.await;
+            std::future::pending::<()>().await
+        }),
+        Err(e) => tracing::error!("proxy stopped: no runtime: {e}"),
+    })?;
+    Ok(())
+}
+
 pub async fn serve(app: AppState, http_port: u16, https_port: u16) -> Result<()> {
     let tls = Arc::new(tls_configs(Arc::new(Resolver(app.clone())))?);
     let (http_key, https_key) = (format!("proxy:{http_port}"), format!("proxy:{https_port}"));
@@ -854,10 +881,16 @@ async fn handle(app: AppState, mut req: Request<Incoming>, peer: SocketAddr, tls
 /// Where a request goes: local replicas only for a hop, a sleeping service woken first (on the
 /// panel), and other servers that just failed skipped unless nothing else is left.
 #[allow(clippy::result_large_err)]
-async fn choose_upstream(app: &App, route: &Route, hop: bool, host: &str) -> Result<Upstream, Response<Body>> {
+async fn choose_upstream(app: &AppState, route: &Route, hop: bool, host: &str) -> Result<Upstream, Response<Body>> {
     let mut upstreams: Vec<Upstream> = route.upstreams.iter().filter(|u| !hop || matches!(u, Upstream::Local(_))).copied().collect();
     if upstreams.is_empty() && route.asleep && *crate::util::read(&app.proxy.me) == "local" {
-        upstreams = crate::sleep::wake(app, route.service_id.as_deref().unwrap_or_default(), route.port).await.map_err(|e| {
+        let (a, id, port) = (app.clone(), route.service_id.clone().unwrap_or_default(), route.port);
+        let wake = async move { crate::sleep::wake(&a, &id, port).await };
+        let woken = match MAIN.get() {
+            Some(main) => main.spawn(wake).await.unwrap_or_else(|_| Err(anyhow::anyhow!("the wake-up was interrupted"))),
+            None => wake.await,
+        };
+        upstreams = woken.map_err(|e| {
             tracing::warn!("waking {host}: {e:#}");
             error_page(route, StatusCode::SERVICE_UNAVAILABLE, "Waking up failed", &e.to_string())
         })?;
@@ -1193,15 +1226,49 @@ mod tests {
 
     /// A closing connection with no whole request yet (a stalled client, an unused preconnect)
     /// closes after its 1 s allowance instead of holding up a reload.
-    #[tokio::test]
-    async fn a_half_sent_request_does_not_hold_a_closing_connection() {
-        use tokio::io::AsyncWriteExt;
+    fn test_app() -> (std::path::PathBuf, AppState) {
         let dir = std::env::temp_dir().join(format!("tugport-test-{}", crate::util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();
         let docker = bollard::Docker::connect_with_http("http://127.0.0.1:9", 5, bollard::API_DEFAULT_VERSION).unwrap();
         let app = App::new(paths, db, crate::crypto::Keyring::new(&[7; 32]), docker, crate::logs::SelfLog::new(dir.join("self")), 1).unwrap();
+        (dir, app)
+    }
+
+    /// The main runtime's only worker stuck (a SQLite fsync under disk load) doesn't hold visitors (#1721).
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_proxy_answers_while_the_main_runtime_is_blocked() {
+        use std::io::{Read, Write};
+        let (dir, app) = test_app();
+        // Not through `serve`: its accept loop stops once another test runs a handoff drain.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        on_own_runtime(async move {
+            let (stream, peer) = tokio::net::TcpListener::from_std(listener).unwrap().accept().await.unwrap();
+            serve_conn(app, TokioIo::new(stream), peer, false, std::future::pending()).await
+        })
+        .unwrap();
+        // Joining blocks this runtime's only thread: a proxy sharing it could not answer.
+        let answer = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHost: nothing.test\r\nConnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        })
+        .join()
+        .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 "), "{answer:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_half_sent_request_does_not_hold_a_closing_connection() {
+        use tokio::io::AsyncWriteExt;
+        let (dir, app) = test_app();
         let h2_preconnect: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
         for sent in [&b"GET /slo"[..], b"GET / HTTP/1.1\r\nHost: a.test\r\n", h2_preconnect] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

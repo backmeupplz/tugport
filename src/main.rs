@@ -290,15 +290,7 @@ async fn serve() -> Result<()> {
             }
         }
     });
-    {
-        let app = app.clone();
-        let (http, https) = (port("TUGPORT_HTTP_PORT", 80), port("TUGPORT_HTTPS_PORT", 443));
-        tokio::spawn(async move {
-            if let Err(e) = proxy::serve(app, http, https).await {
-                tracing::error!("proxy stopped: {e:#}");
-            }
-        });
-    }
+    proxy::spawn(app.clone(), port("TUGPORT_HTTP_PORT", 80), port("TUGPORT_HTTPS_PORT", 443))?;
 
     let listen = app.settings().panel_listen;
     let router = api::router(app.clone());

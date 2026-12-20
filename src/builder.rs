@@ -45,6 +45,7 @@ pub async fn build(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> 
     if d.no_cache {
         log.line("Building without the cache and with freshly pulled base images");
     }
+    let since = chrono::Utc::now();
     let started = std::time::Instant::now();
     match &method {
         Build::Dockerfile { path, target } => {
@@ -63,7 +64,102 @@ pub async fn build(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog) -> 
         Build::Auto => bail!("no build method could be chosen"),
     }
     log.line(&format!("Built {image} in {:.1}s", started.elapsed().as_secs_f32()));
+    // Buildpacks build outside the daemon's BuildKit.
+    if d.no_cache && !matches!(method, Build::Buildpacks { .. }) {
+        forget_older_cache(since, &|l| log.line(l)).await;
+    }
     Ok(image)
+}
+
+/// After a build without the cache, forget the older cache records of the steps it rebuilt (the
+/// same instruction on the same parent layer) and everything built on them. BuildKit keeps both,
+/// and once a cleanup evicts the new record (used once) before the old one, the next cached build
+/// goes back to the old layer, with the Debian packages the rebuild had upgraded. Records match on
+/// the step's text and parent only, so other services with the same step on the same parent (a
+/// `COPY package.json ./` with other files, too) and builds running meanwhile lose that cache as
+/// well: their next build redoes those steps, which costs time, never a deploy. Images keep their
+/// layers, so rollbacks still work.
+pub async fn forget_older_cache(since: chrono::DateTime<chrono::Utc>, log: &(dyn Fn(&str) + Sync)) {
+    let mut du = Command::new("docker");
+    du.args(["buildx", "du", "--format", "json"]);
+    let records: Vec<CacheRecord> = match docker_within(du).await {
+        Ok(out) => out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect(),
+        Err(e) => return log(&format!("Warning: could not list the build cache to forget its older layers: {e:#}")),
+    };
+    // A listing this can't read (a new buildx format) would otherwise stop the cleanup silently.
+    if !records.iter().any(|r| created(r).is_some()) {
+        return log("Warning: could not read the build cache listing, so its older layers stay");
+    }
+    let stale = older_cache(&records, since);
+    if stale.is_empty() {
+        return;
+    }
+    let mut prune = Command::new("docker");
+    // One call: BuildKit removes the children first, then the parents they kept.
+    prune.args(["builder", "prune", "-af", "--filter", &format!("id=^({})$", stale.join("|"))]);
+    match docker_within(prune).await {
+        // It lists what it removed; records a running build holds stay, and could win again later.
+        Ok(out) => match stale.iter().filter(|id| out.contains(id.as_str())).count() {
+            n if n == stale.len() => log(&format!("Forgot {n} older build cache records of the rebuilt steps, so later cached builds keep the new layers")),
+            n => log(&format!("Warning: forgot {n} of {} older build cache records of the rebuilt steps; the rest are in use or already gone", stale.len())),
+        },
+        Err(e) => log(&format!("Warning: could not forget the older build cache: {e:#}")),
+    }
+}
+
+/// A cache listing or prune stuck behind BuildKit must not hold the deploy (and its build slot).
+async fn docker_within(cmd: Command) -> Result<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(300), crate::proc::output(cmd)).await.map_err(|_| anyhow!("it took over 5 minutes"))?
+}
+
+/// A line of `docker buildx du --format json`. (The daemon's own `/system/df` names the parents
+/// `" Parents"`, with a space, so they don't parse from there.)
+#[derive(serde::Deserialize)]
+struct CacheRecord {
+    #[serde(rename = "ID")]
+    id: String,
+    #[serde(rename = "Parents", default, deserialize_with = "nullable")]
+    parents: Vec<String>,
+    #[serde(rename = "Description", default)]
+    description: String,
+    #[serde(rename = "Type", default)]
+    kind: String,
+    /// Go's time format: `2026-12-20 08:00:46.028897447 +0000 UTC`.
+    #[serde(rename = "CreatedAt", default)]
+    created: String,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(<Option<Vec<String>> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
+}
+
+fn created(r: &CacheRecord) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let stamp = r.created.split(' ').take(3).collect::<Vec<_>>().join(" ");
+    chrono::DateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S%.f %z").ok()
+}
+
+/// The records an older build made of the steps built since `since`, and every record on top of them.
+/// Base images (`pulled from` a digest) never go stale; empty descriptions say nothing about the step.
+fn older_cache(records: &[CacheRecord], since: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    use std::collections::HashSet;
+    let step = |r: &CacheRecord| r.kind == "regular" && !r.description.is_empty() && !r.description.starts_with("pulled from ");
+    let rebuilt: HashSet<(&str, &[String])> = records.iter().filter(|r| step(r) && created(r).is_some_and(|t| t >= since)).map(|r| (r.description.as_str(), r.parents.as_slice())).collect();
+    let mut stale: HashSet<&str> = records
+        .iter()
+        .filter(|r| step(r) && created(r).is_some_and(|t| t < since) && rebuilt.contains(&(r.description.as_str(), r.parents.as_slice())))
+        .map(|r| r.id.as_str())
+        .collect();
+    // ponytail: one pass per layer of depth over ~1000 records; fine at that size.
+    loop {
+        let more: Vec<&str> = records.iter().filter(|r| !stale.contains(r.id.as_str()) && r.parents.iter().any(|p| stale.contains(p.as_str()))).map(|r| r.id.as_str()).collect();
+        if more.is_empty() {
+            break;
+        }
+        stale.extend(more);
+    }
+    let mut ids: Vec<String> = stale.into_iter().map(String::from).collect();
+    ids.sort();
+    ids
 }
 
 /// `docker buildx build -f file`. Build-time env for docker: secrets are read from
@@ -278,7 +374,7 @@ fn trusted_builder(builder: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{declared_args, nixpacks_git_sha, railpack_git_sha, trusted_builder};
+    use super::{CacheRecord, declared_args, forget_older_cache, nixpacks_git_sha, older_cache, railpack_git_sha, trusted_builder};
 
     #[test]
     fn only_known_builders_are_trusted() {
@@ -315,5 +411,102 @@ mod tests {
         let out: serde_json::Value = serde_json::from_str(&railpack_git_sha(plan, "abc").unwrap()).unwrap();
         assert_eq!(out["steps"][1]["variables"]["GIT_SHA"], "abc");
         assert_eq!(out["steps"][0]["variables"], serde_json::json!({ "CI": "true" }));
+    }
+
+    /// A no_cache rebuild (#1696): the older chain of the rebuilt steps goes, with what other
+    /// services built on it; base images, unrelated steps, cache mounts and empty records stay.
+    #[test]
+    fn forgets_the_older_cache_of_rebuilt_steps() {
+        let line = |id: &str, parents: &str, desc: &str, kind: &str, day: u8| {
+            format!(r#"{{"CreatedAt":"2026-12-{day:02} 07:59:41.787520517 +0000 UTC","Description":"{desc}","ID":"{id}","Parents":{parents},"Type":"{kind}","UsageCount":1}}"#)
+        };
+        let apt = "mount / from exec /bin/sh -c apt-get update && apt-get upgrade -y";
+        let base = "pulled from docker.io/oven/bun:1.4.5-slim@sha256:b780";
+        let lines = [
+            line("b0", "null", base, "regular", 1),
+            line("b1", "null", base, "regular", 20),
+            line("o1", "[\"b0\"]", apt, "regular", 8),
+            line("o2", "[\"o1\"]", "[3/4] WORKDIR /app", "regular", 8),
+            line("o3", "[\"o2\"]", "[4/4] COPY spam.ts ./", "regular", 17),
+            line("x1", "[\"o1\"]", "[3/5] COPY other.ts ./", "regular", 10),
+            line("u1", "[\"c0\"]", apt, "regular", 8),
+            line("e1", "[\"b0\"]", "", "regular", 8),
+            line("e2", "[\"b0\"]", "", "regular", 20),
+            line("m1", "null", "cached mount /root/.cache", "exec.cachemount", 8),
+            line("m2", "null", "cached mount /root/.cache", "exec.cachemount", 20),
+            line("n1", "[\"b0\"]", apt, "regular", 20),
+            line("n2", "[\"n1\"]", "[3/4] WORKDIR /app", "regular", 20),
+        ];
+        let records: Vec<CacheRecord> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let since = "2026-12-20T00:00:00Z".parse().unwrap();
+        assert_eq!(older_cache(&records, since), ["o1", "o2", "o3", "x1"]);
+        assert!(older_cache(&records[..11], since).is_empty(), "nothing rebuilt, nothing forgotten");
+    }
+
+    /// The ticket's check against a real Docker (#1696): after a no_cache build, a cached build keeps
+    /// the new layer even once a cleanup has evicted it, instead of going back to the older one.
+    /// `cargo test -- --ignored no_cache_layer` (needs buildx with `du --format json`). It forgets
+    /// older cache of any build that ran meanwhile too, like a no_cache deploy would.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn no_cache_layer_survives_eviction() {
+        let tag = format!("w1696-{}", std::process::id());
+        let leftovers = Leftovers(tag.clone());
+        let dir = std::env::temp_dir().join(&tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("FROM alpine:3.20\nRUN cat /proc/sys/kernel/random/uuid > /a # {tag}\nWORKDIR /{tag}\nRUN cat /a > c # {tag}\n");
+        std::fs::write(dir.join("Dockerfile"), file).unwrap();
+        let build = |n: &str, no_cache: bool| {
+            let image = format!("{tag}:{n}");
+            let flags: &[&str] = if no_cache { &["--no-cache", "--pull"] } else { &[] };
+            docker(&[&["buildx", "build", "-q", "--load", "-t", &image][..], flags, &[dir.to_str().unwrap()]].concat());
+            docker(&["run", "--rm", &image, "cat", "c"])
+        };
+        // The test's records made before or since `since` (Docker Desktop's clock is the VM's).
+        let ours = |since, before: bool| leftovers.records().into_iter().filter(|r| super::created(r).is_some_and(|t| (t < since) == before)).map(|r| r.id).collect::<Vec<_>>();
+        let old = build("old", false);
+        build("again", false);
+        let since = chrono::Utc::now();
+        let new = build("new", true);
+        assert_ne!(old, new);
+        assert_eq!(ours(since, true).len(), 3, "the older chain is there, dated before the no_cache build");
+        forget_older_cache(since, &|l| eprintln!("{l}")).await;
+        assert!(ours(since, true).is_empty(), "the older chain is forgotten");
+        assert_eq!(build("cached", false), new);
+        // A cleanup evicts the new records (used least); the old ones are gone, so nothing brings `old` back.
+        let fresh = ours(since, false);
+        assert!(!fresh.is_empty());
+        docker(&["builder", "prune", "-af", "--filter", &format!("id=^({})$", fresh.join("|"))]);
+        assert_ne!(build("evicted", false), old, "a cached build went back to the layer from before the no_cache build");
+    }
+
+    fn docker(args: &[&str]) -> String {
+        let out = std::process::Command::new("docker").args(args).output().unwrap();
+        assert!(out.status.success(), "docker {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Removes the test's images, cache records and folder, also when it fails.
+    struct Leftovers(String);
+
+    impl Leftovers {
+        fn records(&self) -> Vec<CacheRecord> {
+            // Never panics: it also runs while a failed test unwinds.
+            let out = std::process::Command::new("docker").args(["buildx", "du", "--format", "json"]).output().map(|o| o.stdout).unwrap_or_default();
+            String::from_utf8_lossy(&out).lines().filter_map(|l| serde_json::from_str::<CacheRecord>(l).ok()).filter(|r| r.description.contains(&self.0)).collect()
+        }
+    }
+
+    impl Drop for Leftovers {
+        fn drop(&mut self) {
+            let tag = &self.0;
+            let images = ["old", "again", "new", "cached", "evicted"].map(|n| format!("{tag}:{n}"));
+            let _ = std::process::Command::new("docker").args(["rmi", "-f"]).args(&images).output();
+            let ids: Vec<String> = self.records().into_iter().map(|r| r.id).collect();
+            if !ids.is_empty() {
+                let _ = std::process::Command::new("docker").args(["builder", "prune", "-af", "--filter", &format!("id=^({})$", ids.join("|"))]).output();
+            }
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(tag));
+        }
     }
 }

@@ -54,7 +54,11 @@ pub async fn deploy(app: &AppState, s: &Service, d: &Deploy, log: &DeployLog, tu
     // would run the registry's image instead.
     log.line(if d.no_cache { "Building without the cache and with freshly pulled base images" } else { "Building" });
     let build: &[&str] = if d.no_cache { &["build", "--no-cache", "--pull"] } else { &["build"] };
+    let since = chrono::Utc::now();
     crate::proc::run_streamed(compose(build), &|l| log.line(l)).await.context("the build failed")?;
+    if d.no_cache {
+        crate::builder::forget_older_cache(since, &|l| log.line(l)).await;
+    }
     // Under the service's turn: not on a volume a restore has the stack stopped for, nor in the
     // middle of a start or stop.
     let held = crate::sleep::wait_for_turn(&s.id, &|l| log.line(l)).await;

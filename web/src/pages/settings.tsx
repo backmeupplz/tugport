@@ -9,6 +9,7 @@ import {
   Check,
   Empty,
   ErrorBox,
+  Feedback,
   Field,
   FormButtons,
   IconButton,
@@ -1228,6 +1229,11 @@ function AboutCard() {
               <a class="link break-all" href={a.source} target="_blank" rel="noreferrer">
                 {a.source}
               </a>
+            </Row>
+            <Row label="Feedback">
+              <Feedback about={a} class="link">
+                Send feedback…
+              </Feedback>
             </Row>
           </dl>
         )}

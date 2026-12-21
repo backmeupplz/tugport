@@ -16,6 +16,7 @@ mod crypto;
 mod databases;
 mod db;
 mod deploy;
+mod feedback;
 mod git;
 mod handoff;
 mod install;
@@ -76,6 +77,8 @@ enum Cmd {
     Recover { key: Option<String> },
     /// Print the version.
     Version,
+    /// Email feedback to Tugport's developers: opens your mail app with the version and system filled in.
+    Feedback,
     /// Bring the private network between servers up from its saved key and address
     /// (Docker runs this before it starts; it does nothing without one).
     MeshUp,
@@ -104,6 +107,10 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Version => {
             println!("tugport {VERSION} ({COMMIT})");
+            Ok(())
+        }
+        Cmd::Feedback => {
+            feedback::run();
             Ok(())
         }
         Cmd::Install(args) => install::install(args),

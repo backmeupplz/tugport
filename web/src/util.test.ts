@@ -2,7 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  browserName,
   cidr,
+  feedbackMail,
   joinArgs,
   labelsText,
   matchPath,
@@ -176,4 +178,27 @@ test("row edits and form text", () => {
 test("stripAnsi drops color codes and keeps the text", () => {
   assert.equal(stripAnsi("\x1b[35mWARN\x1b[39m Ghost \x1b[1m\x1b[37mstarted\x1b[39m\x1b[22m"), "WARN Ghost started");
   assert.equal(stripAnsi("plain [35m text"), "plain [35m text");
+});
+
+test("the feedback email is the one `tugport feedback` writes", () => {
+  const f = feedbackMail({ platform: "CLI", version: "0.1.97", build: "abc1234", os: "Ubuntu 24.04.1 LTS", device: "x86_64", language: "en-US" });
+  assert.equal(f.subject, "Tugport feedback (CLI 0.1.97)");
+  assert.equal(f.body, "\n\n--\nApp: Tugport CLI 0.1.97 (abc1234)\nSystem: Ubuntu 24.04.1 LTS\nDevice: x86_64\nLanguage: en-US\n");
+  assert.equal(
+    f.url,
+    "mailto:support@borodutch.com?subject=Tugport%20feedback%20%28CLI%200.1.97%29&body=%0D%0A%0D%0A--%0D%0AApp%3A%20Tugport%20CLI%200.1.97%20%28abc1234%29%0D%0ASystem%3A%20Ubuntu%2024.04.1%20LTS%0D%0ADevice%3A%20x86_64%0D%0ALanguage%3A%20en-US%0D%0A",
+  );
+  assert.equal(f.text, "To: support@borodutch.com\nSubject: Tugport feedback (CLI 0.1.97)\n\nApp: Tugport CLI 0.1.97 (abc1234)\nSystem: Ubuntu 24.04.1 LTS\nDevice: x86_64\nLanguage: en-US\n");
+  // Signed out, the panel knows no version: the subject says only where it came from.
+  const web = feedbackMail({ platform: "Web", os: "Firefox 133 on Linux", language: "fr" });
+  assert.equal(web.subject, "Tugport feedback (Web)");
+  assert.equal(web.url, "mailto:support@borodutch.com?subject=Tugport%20feedback%20%28Web%29&body=%0D%0A%0D%0A--%0D%0AApp%3A%20Tugport%20Web%0D%0ASystem%3A%20Firefox%20133%20on%20Linux%0D%0ALanguage%3A%20fr%0D%0A");
+});
+
+test("browsers by name", () => {
+  assert.equal(browserName("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"), "Chrome 131 on macOS");
+  assert.equal(browserName("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"), "Edge 131 on Windows");
+  assert.equal(browserName("Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"), "Firefox 133 on Linux");
+  assert.equal(browserName("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"), "Safari 18 on iOS");
+  assert.equal(browserName("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"), "Chrome 131 on Android");
 });

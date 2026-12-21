@@ -316,3 +316,61 @@ export async function copyText(text: string): Promise<boolean> {
   t.remove();
   return ok;
 }
+
+/** Where *Send feedback…* writes to. */
+export const SUPPORT = "support@borodutch.com";
+
+/**
+ * The *Send feedback…* email, worded as `tugport feedback` writes it (src/feedback.rs; both tests pin the same text):
+ * the app, the system and the language, never a server's address, a project, a service or anything else from the panel.
+ */
+export function feedbackMail(a: { platform: string; version?: string; build?: string; os?: string; device?: string; language?: string }) {
+  const v = a.version ? ` ${a.version}` : "";
+  const subject = `Tugport feedback (${a.platform}${v})`;
+  const app = `Tugport ${a.platform}${v}${a.build ? ` (${a.build})` : ""}`;
+  const details = [
+    ["App", app],
+    ["System", a.os],
+    ["Device", a.device],
+    ["Language", a.language],
+  ]
+    .filter(([, x]) => x)
+    .map(([k, x]) => `${k}: ${x}\n`)
+    .join("");
+  const body = `\n\n--\n${details}`;
+  // As Rust encodes: encodeURIComponent leaves !'()* alone.
+  const enc = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return {
+    subject,
+    body,
+    url: `mailto:${SUPPORT}?subject=${enc(subject)}&body=${enc(body.replace(/\n/g, "\r\n"))}`,
+    /** For when no mail app opens: the address, the subject and the details, to paste into any email. */
+    text: `To: ${SUPPORT}\nSubject: ${subject}\n\n${details}`,
+  };
+}
+
+/** This browser and system as the feedback email names them, e.g. "Chrome 131 on macOS". */
+export function browserName(ua: string) {
+  const b = (
+    [
+      ["Edge", /Edg\/(\d+)/],
+      ["Opera", /OPR\/(\d+)/],
+      ["Firefox", /Firefox\/(\d+)/],
+      ["Chrome", /Chrome\/(\d+)/],
+      ["Safari", /Version\/(\d+)[.\d]* .*Safari/],
+    ] as const
+  )
+    .map(([n, r]) => [n, ua.match(r)] as const)
+    .find(([, m]) => m);
+  const os = (
+    [
+      ["Android", /Android/],
+      ["iOS", /iPhone|iPad/],
+      ["ChromeOS", /CrOS/],
+      ["macOS", /Mac OS X/],
+      ["Windows", /Windows/],
+      ["Linux", /Linux/],
+    ] as const
+  ).find(([, r]) => r.test(ua));
+  return [b && `${b[0]} ${b[1]?.[1]}`, os?.[0]].filter(Boolean).join(" on ");
+}

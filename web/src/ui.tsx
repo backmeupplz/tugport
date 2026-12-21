@@ -4,7 +4,7 @@ import { createContext, type ComponentChildren, type JSX } from "preact";
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ApiError } from "./api";
 import { Icon, type IconName } from "./icons";
-import { copyText, sentence } from "./util";
+import { SUPPORT, browserName, copyText, feedbackMail, sentence } from "./util";
 
 export const errText = (e: unknown) => (e instanceof Error ? sentence(e.message) : "Something went wrong.");
 
@@ -630,17 +630,22 @@ interface Toast {
   id: number;
   text: string;
   tone: "ok" | "bad";
+  /** `focus`: the action takes the keyboard focus once shown. */
+  action?: { label: string; run: () => void; focus?: boolean };
 }
 let pushToast: (t: Toast) => void = () => {};
 let toastId = 0;
-export const toast = (text: string, tone: "ok" | "bad" = "ok") => pushToast({ id: ++toastId, text, tone });
+export const toast = (text: string, tone: "ok" | "bad" = "ok", action?: Toast["action"]) => pushToast({ id: ++toastId, text, tone, action });
 
 export function Toasts() {
   const [list, setList] = useState<Toast[]>([]);
   const ref = useRef<HTMLDivElement>(null);
   pushToast = (t) => {
     setList((l) => [...l, t]);
-    setTimeout(() => setList((l) => l.filter((x) => x.id !== t.id)), t.tone === "bad" ? 7000 : 3500);
+    // A toast stays while the pointer or the keyboard focus is on it, so its action can be reached.
+    const drop = () =>
+      document.querySelector(`[data-toast="${t.id}"]`)?.matches(":hover, :focus-within") ? setTimeout(drop, 1000) : setList((l) => l.filter((x) => x.id !== t.id));
+    setTimeout(drop, t.tone === "bad" || t.action ? 7000 : 3500);
   };
   // A manual popover lives in the top layer; showing it again puts it above any open dialog.
   useEffect(() => {
@@ -651,6 +656,11 @@ export function Toasts() {
       if (list.length) el.showPopover();
     } catch {
       // Browsers without popover support still show the fixed-position stack.
+    }
+    const last = list.at(-1);
+    if (last?.action?.focus) {
+      last.action.focus = false;
+      el.querySelector<HTMLElement>(`[data-toast="${last.id}"] button`)?.focus();
     }
   }, [list]);
   return (
@@ -663,14 +673,53 @@ export function Toasts() {
       {list.map((t) => (
         <div
           key={t.id}
+          data-toast={t.id}
           role={t.tone === "bad" ? "alert" : "status"}
           class={`pointer-events-auto max-w-sm rounded-lg border px-3.5 py-2.5 text-sm shadow-lg ${
             t.tone === "bad" ? "border-bad/40 bg-surface text-bad" : "border-line bg-surface text-text"
           }`}
         >
           {t.text}
+          {t.action && (
+            <button
+              type="button"
+              class="link ml-3 font-medium"
+              onClick={() => {
+                setList((l) => l.filter((x) => x.id !== t.id));
+                t.action?.run();
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>
+  );
+}
+
+/**
+ * *Send feedback…*: a link that opens the mail app with the email filled in (util.ts `feedbackMail`). A page can't tell
+ * whether a mail app took it, so a toast also offers the address and details to copy. It opens in a new tab, so a web
+ * mail handler (Gmail) never replaces the panel. `about` (signed in only) puts this panel's version in the email.
+ */
+export function Feedback(props: { about?: { version: string; commit: string }; class?: string; label?: string; children: ComponentChildren }) {
+  const f = feedbackMail({ platform: "Web", version: props.about?.version, build: props.about?.commit, os: browserName(navigator.userAgent), language: navigator.language });
+  const copy = async () => toast((await copyText(f.text)) ? `Copied. Send them to ${SUPPORT}.` : `Copying did not work. Write to ${SUPPORT}.`);
+  return (
+    <a
+      href={f.url}
+      target="_blank"
+      rel="noreferrer"
+      class={props.class}
+      aria-label={props.label}
+      title={props.label}
+      onClick={(e) => {
+        // Opened from the keyboard (no pointer, so detail 0), Copy takes the focus instead of waiting at the end of the page.
+        toast("No email opened? Copy the address and details, then paste them into an email.", "ok", { label: "Copy", run: copy, focus: e.detail === 0 });
+      }}
+    >
+      {props.children}
+    </a>
   );
 }

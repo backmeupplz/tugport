@@ -1,9 +1,9 @@
 import type { ComponentChildren, ComponentType } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ApiError, MeContext, canSeeServers, clearCache, del, get, onUnauthorized, post, put, startEvents, stopEvents, useNodes, type Me } from "./api";
+import { ApiError, MeContext, canSeeServers, clearCache, del, get, onUnauthorized, post, put, startEvents, stopEvents, useApi, useNodes, type Me } from "./api";
 import { useUrl } from "./router";
 import { Icon, type IconName } from "./icons";
-import { CodeBlock, CodeInput, Empty, ErrorBox, Field, Modal, Page, Toasts, toast, useDialog, useStoredChoice, useSubmit } from "./ui";
+import { CodeBlock, CodeInput, Empty, ErrorBox, Feedback, Field, Modal, Page, Toasts, toast, useDialog, useStoredChoice, useSubmit } from "./ui";
 import { copyText, matchPath } from "./util";
 import { Access, Audit, NewAgent, NewPerson, UserPage } from "./pages/access";
 import { Actions } from "./pages/actions";
@@ -81,7 +81,9 @@ export function App() {
           <button class="btn" onClick={load}>
             Try again
           </button>
+          <Feedback class="link mt-6 block text-sm text-muted">Send feedback</Feedback>
         </div>
+        <Toasts />
       </main>
     );
   }
@@ -166,6 +168,7 @@ function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => vo
   const [collapsed, toggleCollapsed] = useCollapsed();
   const [twofa, setTwofa] = useState(false);
   const [theme, setTheme] = useTheme();
+  const about = useApi<{ version: string; commit: string }>("/about").data;
   const path = url.split("?")[0];
   // A new page starts at the top, before it paints; the drawer closes on any navigation.
   const shown = useRef(path);
@@ -219,22 +222,14 @@ function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => vo
       </nav>
       <div class="space-y-0.5 pb-2">
         <ServerAddress compact={compact} />
-        <a
-          href="https://github.com/backmeupplz/tugport/issues"
-          target="_blank"
-          rel="noreferrer"
-          title={compact ? "Support: report a problem or ask on GitHub" : undefined}
-          aria-label={compact ? "Support" : undefined}
+        <Feedback
+          about={about}
+          label={compact ? "Send feedback" : undefined}
           class={`flex h-9 items-center gap-3 rounded-lg text-sm text-dim hover:bg-raised hover:text-text ${compact ? "mx-auto w-9 justify-center" : "mx-3 px-3"}`}
         >
-          <Icon name="help" />
-          {!compact && (
-            <>
-              <span class="flex-1">Support</span>
-              <Icon name="external" class="size-3.5 text-muted" />
-            </>
-          )}
-        </a>
+          <Icon name="feedback" />
+          {!compact && "Feedback"}
+        </Feedback>
       </div>
       <Account me={me} compact={compact} theme={theme} setTheme={setTheme} openTwofa={() => setTwofa(true)} signOut={props.signOut} />
     </div>
@@ -255,9 +250,14 @@ function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => vo
             <img src="/logo.svg" alt="" class="size-7" />
             <span class="font-semibold tracking-tight">Tugport</span>
           </a>
-          <button class="btn btn-ghost px-2" aria-label="Open the menu" aria-expanded={drawer} onClick={() => setDrawer(true)}>
-            <Icon name="menu" class="size-5" />
-          </button>
+          <div class="flex items-center gap-1">
+            <Feedback about={about} label="Send feedback" class="btn btn-ghost px-2">
+              <Icon name="feedback" class="size-5" />
+            </Feedback>
+            <button class="btn btn-ghost px-2" aria-label="Open the menu" aria-expanded={drawer} onClick={() => setDrawer(true)}>
+              <Icon name="menu" class="size-5" />
+            </button>
+          </div>
         </header>
         <main id="main">
           <Routes path={path} />

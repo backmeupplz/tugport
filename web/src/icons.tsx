@@ -26,7 +26,7 @@ const PATHS = {
   actions: "M3 12h4l3-7.5 4 15 3-7.5h4",
   grid: "M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z",
   list: "M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01",
-  help: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.9-.9 1.5v.7M12 17h.01",
+  feedback: "M20 15.5a1.5 1.5 0 0 1-1.5 1.5H8l-4 3.5V6a1.5 1.5 0 0 1 1.5-1.5h13A1.5 1.5 0 0 1 20 6z",
 } as const;
 
 export type IconName = keyof typeof PATHS;

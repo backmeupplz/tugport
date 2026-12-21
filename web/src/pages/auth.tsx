@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, post } from "../api";
-import { CodeInput, ErrorBox, Field, Input, useForm, useSubmit } from "../ui";
+import { CodeInput, ErrorBox, Feedback, Field, Input, Toasts, useForm, useSubmit } from "../ui";
 
 function AuthCard(props: { title: string; sub?: string; children: ComponentChildren }) {
   return (
@@ -16,7 +16,10 @@ function AuthCard(props: { title: string; sub?: string; children: ComponentChild
           {props.sub && <p class="mt-1 text-dim">{props.sub}</p>}
           <div class="mt-5">{props.children}</div>
         </div>
+        {/* Signing in and setting up is where people get stuck. */}
+        <Feedback class="link mx-auto mt-5 block w-fit text-sm text-muted">Send feedback</Feedback>
       </div>
+      <Toasts />
     </main>
   );
 }

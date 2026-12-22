@@ -342,6 +342,9 @@ async fn fetch(app: &App, s: &Service, provider_id: Option<&str>, repo: &str, gi
             run(&["checkout", "-q", "--force", git_ref]).await?;
         } else {
             log(&format!("Fetching {git_ref} from {}", redact(&url)));
+            if !fresh {
+                let _ = run(&HAVE).await; // fails when nothing was ever checked out here
+            }
             // --depth on an existing shallow clone downloads the whole tree again, so only the first fetch has it.
             let args: &[&str] = if fresh { &["fetch", "-q", "--depth", "1", "--no-tags", "origin", git_ref] } else { &["fetch", "-q", "--no-tags", "origin", git_ref] };
             if let Err(e) = crate::proc::run_streamed(git(args), log).await {
@@ -369,6 +372,10 @@ async fn fetch(app: &App, s: &Service, provider_id: Option<&str>, repo: &str, gi
     log(&format!("Checked out {} {}", sha.get(..7).unwrap_or(&sha), msg.lines().next().unwrap_or("")));
     Ok((sha, msg))
 }
+
+/// Names the commit that is checked out. git only tells a host about commits that have a name, and deploys fetch by
+/// commit id, which gives them none: without this the host sends every file again.
+const HAVE: [&str; 3] = ["update-ref", "refs/tugport/deployed", "HEAD"];
 
 /// Remove the `*.lock` files in a checkout's `.git` folder (submodules' included). A deploy that is
 /// cancelled or interrupted kills git mid-command, and its lock (config.lock, index.lock, a ref's
@@ -723,6 +730,42 @@ mod tests {
         std::fs::remove_file(root.join("a/b/out")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", root.join("abs")).unwrap();
         assert!(check_links(&root).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_second_fetch_downloads_only_what_changed() {
+        let root = std::env::temp_dir().join(format!("tp-fetch-{}", util::id()));
+        let (host, clone) = (root.join("host"), root.join("clone"));
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let mut c = std::process::Command::new("git");
+            // Every fetch stays a pack of its own, so they can be told apart.
+            c.arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "fetch.unpackLimit=1", "-c", "maintenance.auto=false"]).args(args);
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&host, &["init", "-q"]);
+        git(&host, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git(&clone, &["init", "-q"]);
+        git(&clone, &["remote", "add", "origin", &format!("file://{}", host.display())]);
+        std::fs::write(host.join("big"), "kept").unwrap();
+        for (text, depth) in [("one", &["--depth", "1"][..]), ("two", &[])] {
+            std::fs::write(host.join("small"), text).unwrap();
+            git(&host, &["add", "-A"]);
+            git(&host, &["commit", "-qm", text]);
+            if depth.is_empty() {
+                git(&clone, &HAVE);
+            }
+            git(&clone, &[&["fetch", "-q", "--no-tags"], depth, &["origin", &git(&host, &["rev-parse", "HEAD"])]].concat());
+            git(&clone, &["checkout", "-q", "--force", "FETCH_HEAD"]);
+            assert_eq!(std::fs::read_to_string(clone.join("small")).unwrap(), text);
+        }
+        let big = git(&clone, &["rev-parse", "HEAD:big"]);
+        let packs = std::fs::read_dir(clone.join(".git/objects/pack")).unwrap().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|e| e == "idx"));
+        assert_eq!(packs.filter(|f| git(&clone, &["verify-pack", "-v", f.to_str().unwrap()]).contains(&big)).count(), 1, "\"big\" was sent twice");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

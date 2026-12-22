@@ -144,7 +144,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_command_takes_its_children_with_it() {
-        let dir = std::env::temp_dir().join(format!("tp-group-{}", crate::util::id()));
+        let dir = crate::testdir::dir().join(format!("tp-group-{}", crate::util::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (dropped, finished) = (dir.join("dropped"), dir.join("finished"));
         let started = Mutex::new(false);

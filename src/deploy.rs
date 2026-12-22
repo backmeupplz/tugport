@@ -855,7 +855,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_queues_cut_deploys_again_once_and_keeps_the_newest_queued_one() {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();
@@ -1065,7 +1065,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, api).await });
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();

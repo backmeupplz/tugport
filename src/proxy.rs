@@ -1227,7 +1227,7 @@ mod tests {
     /// A closing connection with no whole request yet (a stalled client, an unused preconnect)
     /// closes after its 1 s allowance instead of holding up a reload.
     fn test_app() -> (std::path::PathBuf, AppState) {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", crate::util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", crate::util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();
@@ -1410,7 +1410,7 @@ mod tests {
     /// The route of a.test, live on deploy `old` (and asleep with `asleep`), from a container
     /// listing of (deploy, state, ip) replicas; `during` runs while that listing is on its way.
     async fn route_during_the_listing(listing: &'static [(&'static str, &'static str, &'static str)], asleep: bool, during: fn(&App)) -> RouteSpec {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", crate::util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", crate::util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();

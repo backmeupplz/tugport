@@ -1017,7 +1017,7 @@ mod tests {
     /// Restic's JSON output: progress is kept but not logged line by line, errors and text are logged.
     #[tokio::test]
     async fn run_log_reads_restic() {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(paths.backup_logs()).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();

@@ -279,7 +279,7 @@ mod tests {
     /// lock is not held for writing (it records each on arrival; like Docker's, a stopping
     /// container shows running until the stop is answered).
     async fn asleep_app_held(port: u16, timeout_s: u32, ips: &'static [&'static str]) -> (AppState, String, Arc<Mutex<Vec<String>>>, std::path::PathBuf, Arc<tokio::sync::RwLock<()>>) {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", util::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = crate::db::Db::open(&paths.db()).unwrap();

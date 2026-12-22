@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn finds_symlinks_that_leave_the_checkout() {
-        let root = std::env::temp_dir().join(format!("tp-links-{}", util::id()));
+        let root = crate::testdir::dir().join(format!("tp-links-{}", util::id()));
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::os::unix::fs::symlink("../b", root.join("a/up")).unwrap();
         std::os::unix::fs::symlink("b/missing", root.join("a/dangling")).unwrap();
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn a_second_fetch_downloads_only_what_changed() {
-        let root = std::env::temp_dir().join(format!("tp-fetch-{}", util::id()));
+        let root = crate::testdir::dir().join(format!("tp-fetch-{}", util::id()));
         let (host, clone) = (root.join("host"), root.join("clone"));
         std::fs::create_dir_all(&host).unwrap();
         std::fs::create_dir_all(&clone).unwrap();
@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn clears_locks_left_by_an_interrupted_git() {
-        let root = std::env::temp_dir().join(format!("tp-locks-{}", util::id()));
+        let root = crate::testdir::dir().join(format!("tp-locks-{}", util::id()));
         let git = root.join(".git");
         std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
         std::fs::create_dir_all(git.join("modules/sub")).unwrap();

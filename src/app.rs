@@ -59,7 +59,7 @@ impl App {
     /// A throwaway app for tests: its own data dir, and a Docker that never answers.
     #[cfg(test)]
     pub fn test() -> AppState {
-        let dir = std::env::temp_dir().join(format!("tugport-test-{}", util::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-test-{}", util::id()));
         let paths = Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.data).unwrap();
         let db = Db::open(&paths.db()).unwrap();

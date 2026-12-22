@@ -1677,7 +1677,7 @@ mod tests {
 
     #[test]
     fn mesh_up_without_a_mesh_does_nothing() {
-        let dir = std::env::temp_dir().join(format!("tugport-meshup-{}", std::process::id()));
+        let dir = crate::testdir::dir().join(format!("tugport-meshup-{}", std::process::id()));
         let paths = crate::paths::Paths { etc: dir.join("etc"), data: dir.join("data"), run: dir.join("run") };
         std::fs::create_dir_all(&paths.etc).unwrap();
         std::fs::create_dir_all(&paths.data).unwrap();

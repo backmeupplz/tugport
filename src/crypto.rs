@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn key_file_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("tp-crypto-{}", crate::util::id()));
+        let dir = crate::testdir::dir().join(format!("tp-crypto-{}", crate::util::id()));
         let (key, store) = create_master(&dir).unwrap();
         if store == KeyStore::File {
             assert_eq!(*load_master(&dir).unwrap(), *key);

@@ -39,6 +39,8 @@ mod secrets;
 mod shim;
 mod sleep;
 mod store;
+#[cfg(test)]
+mod testdir;
 mod tools;
 mod tunnel;
 mod updates;

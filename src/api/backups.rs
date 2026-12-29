@@ -7,7 +7,7 @@ use crate::app::AppState;
 use crate::auth::Role;
 use crate::{backup, util};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::sse;
 use futures_util::future::ready;
 use futures_util::stream::{self, BoxStream, StreamExt};
@@ -23,6 +23,7 @@ pub async fn list_targets(State(app): State<AppState>, a: Auth) -> ApiResult<Jso
             && let Ok(t) = backup::target(&app, id)
         {
             row["storage_class"] = json!(t.storage_class());
+            row["full_prune"] = json!(t.full_prune());
         }
     }
     Ok(Json(json!({ "targets": rows })))
@@ -51,6 +52,12 @@ pub async fn create_target(State(app): State<AppState>, Owner(a): Owner, Json(b)
         && !(b.kind == "s3" && class.as_str().is_some_and(|c| backup::STORAGE_CLASSES.contains(&c)))
     {
         return Err(ApiError::bad_request("storage_class is STANDARD, STANDARD_IA, GLACIER_IR or DEEP_ARCHIVE, and only s3 targets have one"));
+    }
+    match &b.config["full_prune"] {
+        Value::Null | Value::Bool(false) => {}
+        Value::Bool(true) if b.config["storage_class"] != "DEEP_ARCHIVE" => {}
+        Value::Bool(true) => return Err(ApiError::bad_request("full_prune rewrites stored data, which S3 can't read in DEEP_ARCHIVE; pick another storage_class")),
+        _ => return Err(ApiError::bad_request("full_prune is true or false")),
     }
     if b.kind == "local" && !b.config["path"].as_str().unwrap_or("").starts_with('/') {
         return Err(ApiError::bad_request("local targets need an absolute path"));
@@ -195,10 +202,28 @@ pub async fn update_job(State(app): State<AppState>, a: Auth, Path(id): Path<Str
     Ok(ok())
 }
 
-pub async fn delete_job(State(app): State<AppState>, a: Auth, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)] // a misspelled `backups` would remove the job and orphan its backups
+pub struct DeleteJobQuery {
+    #[serde(default)]
+    backups: bool,
+}
+
+/// Remove a job; with `backups`, everything it has backed up too.
+pub async fn delete_job(State(app): State<AppState>, a: Auth, Path(id): Path<String>, Query(q): Query<DeleteJobQuery>) -> ApiResult<Json<Value>> {
     let (j, project) = job_project(&app, &id)?;
     require_job(&a, &project, Role::Admin)?;
-    app.db.exec("DELETE FROM backup_jobs WHERE id = ?1", [&j.id])?;
+    if q.backups {
+        match &project {
+            Some(p) if a.0.can_destroy(p) => {}
+            None => {} // the owner's, checked above
+            _ => return Err(ApiError::forbidden("deleting backups needs the admin role and the destroy grant")),
+        }
+        app.audit(Some(&a.0), "backup.job_delete_backups", project.as_deref(), j.service_id.as_deref(), Some(&j.kind), None);
+        detached(async move { backup::delete_job(&app, &j).await }).await?.map_err(bad)?;
+        return Ok(ok());
+    }
+    backup::forget_job(&app, &j).map_err(bad)?;
     app.audit(Some(&a.0), "backup.job_delete", project.as_deref(), j.service_id.as_deref(), Some(&j.kind), None);
     Ok(ok())
 }

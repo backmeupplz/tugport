@@ -654,6 +654,7 @@ interface Target {
   name: string;
   kind: string;
   storage_class?: string | null;
+  full_prune?: boolean;
 }
 
 const storageClasses: [string, string][] = [
@@ -732,7 +733,8 @@ function Backups() {
                 <li key={t.id} class="row flex-nowrap">
                   <span class="min-w-0 flex-1">
                     <span class="font-medium">{t.name}</span> <span class="chip">{t.kind}</span>{" "}
-                    {t.storage_class && <span class="chip">{storageClasses.find(([c]) => c === t.storage_class)?.[1] ?? t.storage_class}</span>}
+                    {t.storage_class && <span class="chip">{storageClasses.find(([c]) => c === t.storage_class)?.[1] ?? t.storage_class}</span>}{" "}
+                    {t.full_prune && <span class="chip">full prune</span>}
                   </span>
                   <Action class="btn btn-ghost btn-sm px-2 text-bad" label={`Remove ${t.name}`} confirm={`Remove ${t.name}?`} run={() => del(`/backups/targets/${t.id}`).then(targets.reload)}>
                     <Icon name="trash" />
@@ -786,7 +788,7 @@ function Backups() {
                     <Action
                       class="btn btn-ghost btn-sm px-2 text-bad"
                       label="Remove this job"
-                      confirm="Remove this job? Existing backups stay in the target."
+                      confirm="Remove this job? Its backups stay in the target. To delete those too, open Runs instead."
                       run={() => del(`/backups/jobs/${j.id}`).then(jobs.reload)}
                     >
                       <Icon name="trash" />
@@ -800,7 +802,7 @@ function Backups() {
       </Card>
       {addTarget && <TargetForm onClose={() => setAddTarget(false)} onSaved={targets.reload} />}
       {addJob && targets.data && <JobForm targets={targets.data.targets} services={services} onClose={() => setAddJob(false)} onSaved={jobs.reload} />}
-      {runsOf && <Runs job={runsOf} archived={target(runsOf.target_id)?.storage_class === "DEEP_ARCHIVE"} onLog={setLogId} onClose={() => setRunsOf(null)} />}
+      {runsOf && <Runs job={runsOf} archived={target(runsOf.target_id)?.storage_class === "DEEP_ARCHIVE"} onLog={setLogId} onDeleted={jobs.reload} onClose={() => setRunsOf(null)} />}
       <RunLog id={logId} onClose={() => setLogId(null)} />
     </>
   );
@@ -808,6 +810,8 @@ function Backups() {
 
 function TargetForm(props: { onClose: () => void; onSaved: () => void }) {
   const { f, set } = useForm<Record<string, string>>({ name: "", kind: "s3", storage_class: "STANDARD" });
+  const [fullPrune, setFullPrune] = useState(false);
+  const archive = f.kind === "s3" && f.storage_class === "DEEP_ARCHIVE";
   const s3: [string, string, string?][] = [
     ["endpoint", "Endpoint (optional, empty for AWS)", "url"],
     ["bucket", "Bucket"],
@@ -818,8 +822,9 @@ function TargetForm(props: { onClose: () => void; onSaved: () => void }) {
   ];
   const s = useSubmit(async () => {
     const fields = f.kind === "s3" ? s3.map(([k]) => k) : ["path"];
-    const config: Record<string, string> = Object.fromEntries(fields.filter((k) => f[k]?.trim()).map((k) => [k, f[k].trim()]));
+    const config: Record<string, string | boolean> = Object.fromEntries(fields.filter((k) => f[k]?.trim()).map((k) => [k, f[k].trim()]));
     if (f.kind === "s3" && f.storage_class !== "STANDARD") config.storage_class = f.storage_class;
+    if (fullPrune && !archive) config.full_prune = true;
     await post("/backups/targets", { name: f.name.trim(), kind: f.kind, config });
     props.onSaved();
     props.onClose();
@@ -846,6 +851,14 @@ function TargetForm(props: { onClose: () => void; onSaved: () => void }) {
           <Field label="Storage class" hint={storageHints[f.storage_class]}>
             <Select value={f.storage_class} onChange={(storage_class) => set({ storage_class })} options={storageClasses} />
           </Field>
+        )}
+        {!archive && (
+          <Check
+            checked={fullPrune}
+            onChange={setFullPrune}
+            label="Remove expired data completely"
+            hint="Otherwise up to 5% of the data may belong to backups that are already gone. Turn this on if data deleted from a service must leave its backups too. It downloads and uploads more, which costs more where traffic, retrieval or early deletion is billed."
+          />
         )}
         <FormButtons s={s} submit="Add target" onCancel={props.onClose} />
       </form>
@@ -932,7 +945,7 @@ function JobForm(props: { targets: Target[]; services: ServiceRef[] | null; onCl
   );
 }
 
-function Runs(props: { job: Job; archived: boolean; onLog: (id: string) => void; onClose: () => void }) {
+function Runs(props: { job: Job; archived: boolean; onLog: (id: string) => void; onDeleted: () => void; onClose: () => void }) {
   const r = useApi<{ runs: Run[] }>(`/backups/jobs/${props.job.id}/runs`, (e) => e.kind === "backup");
   const restore = async (id: string, test: boolean, full = false) => {
     const res = await post<{ message?: string }>(`/backups/runs/${id}/restore`, { test, full });
@@ -1000,6 +1013,21 @@ function Runs(props: { job: Job; archived: boolean; onLog: (id: string) => void;
           )
         }
       </Loaded>
+      <div class="mt-4 flex justify-end">
+        <Action
+          class="btn btn-danger"
+          confirm="Delete this job and every backup it has made? They can't be restored after that."
+          done="The job and its backups were deleted."
+          run={() =>
+            del(`/backups/jobs/${props.job.id}?backups=true`).then(() => {
+              props.onDeleted();
+              props.onClose();
+            })
+          }
+        >
+          Delete job and backups
+        </Action>
+      </div>
     </Modal>
   );
 }

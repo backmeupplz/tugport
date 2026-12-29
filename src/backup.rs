@@ -9,7 +9,7 @@ use crate::{databases, runtime, store, util};
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,6 +34,12 @@ impl Target {
     /// The S3 storage class backup data goes to, None for Standard (and local targets).
     pub fn storage_class(&self) -> Option<&str> {
         self.config.get("storage_class").and_then(|v| v.as_str()).filter(|c| self.kind == "s3" && *c != "STANDARD")
+    }
+
+    /// Whether retention leaves nothing of a removed backup behind. Restic otherwise tolerates 5% of
+    /// unused data, which saves traffic but can keep a deleted row in the target for good.
+    pub fn full_prune(&self) -> bool {
+        self.config["full_prune"] == true
     }
 }
 
@@ -120,7 +126,8 @@ fn restic_cmd(repo: &Repo, extra_mounts: &[String], args: &[&str]) -> Command {
 /// Restic run by `docker` aimed at some server (volumes are read where they live).
 fn restic_on(mut c: Command, repo: &Repo, extra_mounts: &[String], args: &[&str]) -> Command {
     // With --json restic reports progress 60 times a second unless told otherwise.
-    c.args(["run", "--rm", "-i", "--hostname", "tugport", "-e", "RESTIC_PROGRESS_FPS=1", "--env-file"]).arg(&repo.env_file);
+    // Restic must be PID 1: `unlock` takes a lock from its own hostname whose PID it can't see for a dead one.
+    c.args(["run", "--rm", "-i", "--init=false", "--hostname", "tugport", "-e", "RESTIC_PROGRESS_FPS=1", "--env-file"]).arg(&repo.env_file);
     for m in repo.mounts.iter().chain(extra_mounts) {
         c.arg("-v").arg(m);
     }
@@ -154,7 +161,7 @@ fn restic_args(class: Option<&str>, args: &[&str]) -> Vec<String> {
     // exclusively) would otherwise fail each other.
     out.extend(["--retry-lock".to_string(), "2h".into()]);
     out.extend(args.iter().map(|a| a.to_string()));
-    if deep && args.first() == Some(&"forget") {
+    if deep && matches!(args.first(), Some(&"forget" | &"prune")) {
         out.push("--repack-cacheable-only".into());
     }
     out
@@ -188,11 +195,21 @@ async fn ensure_repo(repo: &Repo, log: &RunLog) -> Result<()> {
     let mut check = restic_cmd(repo, &[], &["cat", "config"]);
     check.stdout(Stdio::null()).stderr(Stdio::null());
     if check.status().await?.success() {
+        unlock_stale(repo).await;
         return Ok(());
     }
     log.line("Creating the backup repository…");
     crate::proc::output(restic_cmd(repo, &[], &["init"])).await.context("initialising the backup repository")?;
     Ok(())
+}
+
+/// Drop the locks of restics that died (a crash or reboot), which would fail every retention from
+/// then on. A live one renews its lock every 5 minutes, and only locks older than 30 are removed.
+/// Failing is no reason to skip a backup: another job may have removed the same lock first.
+async fn unlock_stale(repo: &Repo) {
+    if let Err(e) = crate::proc::output(restic_cmd(repo, &[], &["unlock"])).await {
+        tracing::warn!("removing stale locks from a backup repository failed: {e:#}");
+    }
 }
 
 /// The server a job's volume lives on: its service's server, else this one.
@@ -502,11 +519,16 @@ fn human(n: u64) -> String {
 
 /// Record a run (backup, restore or test-restore) as started, with its log.
 fn start_run(app: &AppState, j: &Job, kind: &str, snapshot: Option<&str>) -> Result<RunLog> {
+    let deleting = util::lock(&DELETING); // held until the run is recorded, which a delete checks
+    if deleting.contains(&j.id) {
+        bail!("this job is being deleted");
+    }
     let id = util::id();
     app.db.exec(
         "INSERT INTO backup_runs (id, job_id, kind, status, snapshot, started_at) VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
         params![id, j.id, kind, snapshot, util::now()],
     )?;
+    drop(deleting);
     let file = std::fs::OpenOptions::new().create(true).append(true).open(log_path(app, &id)).ok();
     let log = RunLog {
         app: app.clone(),
@@ -610,8 +632,79 @@ async fn backup(app: &App, j: &Job, log: &RunLog) -> Result<(Option<String>, Opt
     let (snapshot, size) = out.as_ref().map(summary).unwrap_or_default();
     let keep = j.keep_last.max(1);
     log.line(&format!("Applying retention (keep the last {keep})…"));
-    crate::proc::output(restic_cmd(&repo, &[], &["forget", "--tag", &job_tag, "--keep-last", &keep.to_string(), "--prune"])).await.context("applying retention")?;
+    let keep = keep.to_string();
+    let mut args = vec!["forget", "--tag", &job_tag, "--keep-last", &keep, "--prune"];
+    if t.full_prune() {
+        args.extend(["--max-unused", "0"]);
+    }
+    crate::proc::output(restic_cmd(&repo, &[], &args)).await.context("applying retention")?;
     Ok((snapshot, size))
+}
+
+/// The jobs being deleted with their backups. `start_run` begins nothing for them.
+static DELETING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// One job in `DELETING` while alive.
+struct Deleting<'a>(&'a str);
+
+impl Drop for Deleting<'_> {
+    fn drop(&mut self) {
+        util::lock(&DELETING).remove(self.0);
+    }
+}
+
+/// Remove a job, leaving its backups in the target.
+pub fn forget_job(app: &App, j: &Job) -> Result<()> {
+    let deleting = util::lock(&DELETING);
+    if deleting.contains(&j.id) {
+        bail!("this job is being deleted with its backups");
+    }
+    app.db.exec("DELETE FROM backup_jobs WHERE id = ?1", [&j.id])?;
+    Ok(())
+}
+
+/// Remove a job and every backup it has made from its target.
+pub async fn delete_job(app: &App, j: &Job) -> Result<()> {
+    if !util::lock(&DELETING).insert(j.id.clone()) {
+        bail!("this job is already being deleted");
+    }
+    let _deleting = Deleting(&j.id);
+    delete_backups(app, j).await?;
+    app.db.exec("DELETE FROM backup_jobs WHERE id = ?1", [&j.id])?;
+    Ok(())
+}
+
+async fn delete_backups(app: &App, j: &Job) -> Result<()> {
+    let any = |which: &str| app.db.row(&format!("SELECT 1 FROM backup_runs WHERE job_id = ?1 AND {which} LIMIT 1"), [&j.id], |_| Ok(())).map(|r| r.is_some());
+    if any("status = 'running'")? {
+        bail!("this job is running; delete it with its backups once that is done");
+    }
+    if !any("kind = 'backup'")? {
+        return Ok(()); // there may be no repository yet
+    }
+    let repo = repo(app, &target(app, &j.target_id)?)?;
+    let tag = format!("job:{}", j.id);
+    unlock_stale(&repo).await;
+    crate::proc::output(restic_cmd(&repo, &[], &["forget", "--tag", &tag, "--unsafe-allow-remove-all"])).await.context("deleting the backups")?;
+    // On its own, since `forget --prune` skips it when an earlier try already removed the snapshots.
+    let prune: &[&str] = if repo.archived() { &["prune"] } else { &["prune", "--max-unused", "0"] };
+    // Restic succeeds even when it could not list the snapshots or remove some files.
+    let left = Mutex::new(None);
+    crate::proc::run_streamed(restic_cmd(&repo, &[], prune), &|l| {
+        if l.contains("unable to remove") {
+            *util::lock(&left) = Some(l.to_string());
+        }
+    })
+    .await
+    .context("deleting the backups' data")?;
+    if let Some(l) = left.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        bail!("some of the backups' data could not be deleted, try again: {l}");
+    }
+    let snapshots = crate::proc::output(restic_cmd(&repo, &[], &["snapshots", "--tag", &tag, "--json"])).await.context("checking that the backups are gone")?;
+    if snapshots.trim() != "[]" {
+        bail!("some of the job's backups are still there, try again");
+    }
+    Ok(())
 }
 
 /// Restore a run in place, or (test) into a throwaway copy that is checked and removed. A test of
@@ -919,7 +1012,7 @@ async fn start_due(app: AppState, running: Arc<Mutex<HashSet<String>>>) -> Resul
         let Some(cron) = cron(&schedule) else { continue };
         let from = chrono::DateTime::from_timestamp(last, 0).unwrap_or(now);
         let Ok(next) = cron.find_next_occurrence(&from, false) else { continue };
-        if next > now || !util::lock(&running).insert(id.clone()) {
+        if next > now || util::lock(&DELETING).contains(&id) || !util::lock(&running).insert(id.clone()) {
             continue;
         }
         let (app, running) = (app.clone(), running.clone());
@@ -1077,6 +1170,7 @@ mod tests {
         let deep = restic_args(s3("DEEP_ARCHIVE").storage_class(), &forget);
         assert!(deep.windows(2).any(|w| w == ["-o", "s3.storage-class=DEEP_ARCHIVE"]), "{deep:?}");
         assert!(deep.ends_with(&["--prune".to_string(), "--repack-cacheable-only".to_string()]), "{deep:?}");
+        assert!(restic_args(Some("DEEP_ARCHIVE"), &["prune"]).ends_with(&["prune".to_string(), "--repack-cacheable-only".to_string()]));
         let restore = restic_args(Some("DEEP_ARCHIVE"), &["restore", "abc"]);
         assert_eq!(restore[..2], ["-e", "RESTIC_FEATURES=s3-restore"]);
         assert!(restore.contains(&"s3.enable-restore=true".to_string()), "{restore:?}");
@@ -1086,6 +1180,28 @@ mod tests {
             assert_eq!(args[..3], [RESTIC, "--retry-lock", "2h"]);
             assert!(!args.iter().any(|a| a.contains("storage-class") || a == "--repack-cacheable-only"), "{args:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_being_deleted_starts_nothing() {
+        let app = crate::app::App::test();
+        app.db.exec("INSERT INTO backup_targets (id, name, kind, config, created_at) VALUES ('t', 't', 'local', x'00', 0)", []).unwrap();
+        app.db.exec("INSERT INTO backup_jobs (id, target_id, kind, schedule, keep_last, created_at) VALUES ('del1', 't', 'state', '0 3 * * *', 7, 0)", []).unwrap();
+        let j = job(&app, "del1").unwrap();
+        util::lock(&DELETING).insert(j.id.clone());
+        assert!(start_run(&app, &j, "backup", None).is_err());
+        assert!(delete_job(&app, &j).await.is_err());
+        assert!(forget_job(&app, &j).is_err() && job(&app, "del1").is_ok());
+        util::lock(&DELETING).remove(&j.id);
+        let run = start_run(&app, &j, "backup", None).unwrap();
+        assert!(delete_job(&app, &j).await.unwrap_err().to_string().contains("running"));
+        end_run(&app, &run, Some("x"), None, None).unwrap();
+        // The target can't be opened: the job stays, and may run again.
+        assert!(delete_job(&app, &j).await.is_err());
+        assert!(job(&app, "del1").is_ok() && util::lock(&DELETING).is_empty());
+        app.db.exec("DELETE FROM backup_runs", []).unwrap();
+        delete_job(&app, &j).await.unwrap();
+        assert!(job(&app, "del1").is_err());
     }
 
     /// A consumer that talks a lot before reading (restic's progress) must not deadlock the pipe.

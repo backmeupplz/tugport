@@ -74,6 +74,7 @@ jobs:
         with:
           name: tugport-linux-${{ matrix.arch }}
           path: tugport-linux-${{ matrix.arch }}
+          if-no-files-found: error # a runner once cut the build off and went on; v0.1.99 came out without x86_64
 
   # One job publishes everything at once, so releases/latest/download/* never 404s mid-release.
   release:

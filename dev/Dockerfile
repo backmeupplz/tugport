@@ -1,5 +1,5 @@
 # Linux build + test box: Rust (glibc + static musl), its own Docker daemon, git, WireGuard tools.
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+FROM rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
 RUN apt-get update && apt-get install -y --no-install-recommends \
       musl-tools git iptables iproute2 wireguard-tools procps curl ca-certificates jq sqlite3 dnsutils \
     && curl -fsSL https://get.docker.com | sh \

@@ -679,15 +679,14 @@ pub async fn create_replica(app: &App, node: &NodeHandle, s: &Service, deploy_id
     };
     // A leftover container with the same name (from a crashed deploy) would block creation.
     let _ = force_remove(&node.docker, &name, deploy_id == RESTORE_TEST).await;
-    let created = node
-        .docker
+    let created = slow(node.docker.clone())
         .create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..Default::default() }), config)
         .await
         .with_context(|| format!("creating container {name}"))?;
     Ok(created.id)
 }
 
-/// Calls that wait on the daemon's own work (starting, stopping, removing, loading images) can
+/// Calls that wait on the daemon's own work (creating, starting, stopping, removing, saving and loading images) can
 /// take minutes on a host with saturated disks; bollard's 2-minute default would report a failure
 /// while Docker is still doing the work.
 pub const SLOW: Duration = Duration::from_secs(600);

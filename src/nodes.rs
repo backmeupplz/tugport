@@ -1363,7 +1363,7 @@ pub async fn ship_image(app: &App, node: &NodeHandle, s: &Service, image: &str, 
     // repo:tag, so the node ends up with the same image name, ready to run.
     use futures_util::StreamExt;
     let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(16);
-    let (panel, image_name) = (app.docker.clone(), image.to_string());
+    let (panel, image_name) = (crate::runtime::slow(app.docker.clone()), image.to_string());
     let feeder = tokio::spawn(async move {
         let mut export = panel.export_image(&image_name);
         while let Some(chunk) = export.next().await {

@@ -1,4 +1,4 @@
-mod access;
+pub(crate) mod access;
 mod backups;
 mod cloud;
 mod console;

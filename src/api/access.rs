@@ -152,16 +152,58 @@ fn totp_secret(app: &AppState, user_id: &str) -> ApiResult<Option<Vec<u8>>> {
     Ok(app.db.conn().query_row("SELECT totp_secret FROM users WHERE id = ?1", [user_id], |r| r.get(0))?)
 }
 
+struct Person {
+    id: String,
+    name: String,
+    password_hash: Option<String>,
+    totp_secret: Option<Vec<u8>>,
+}
+
+/// The person who signs in with this name or email; agents and disabled people cannot.
+fn find_person(db: &Db, who: &str) -> rusqlite::Result<Option<Person>> {
+    db.row(
+        "SELECT id, name, password_hash, totp_secret FROM users WHERE kind = 'human' AND disabled = 0 AND (name = ?1 OR email = ?1) ORDER BY name = ?1 DESC LIMIT 1",
+        [who],
+        |r| Ok(Person { id: r.get(0)?, name: r.get(1)?, password_hash: r.get(2)?, totp_secret: r.get(3)? }),
+    )
+}
+
+/// Save a person's new password and end their sessions.
+fn save_password(conn: &rusqlite::Connection, user_id: &str, hash: &str) -> rusqlite::Result<()> {
+    conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2 AND kind = 'human'", params![hash, user_id])?;
+    conn.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])?;
+    Ok(())
+}
+
+pub struct PasswordReset {
+    pub name: String,
+    pub password: String,
+    pub totp: bool,
+}
+
+/// `tugport reset-password`: give a person a random new password. For whoever has root on the
+/// server, so it asks for nothing else; 2FA stays on.
+pub fn reset_password(db: &Db, who: &str) -> anyhow::Result<PasswordReset> {
+    let who = who.trim();
+    let p = find_person(db, who)?.ok_or_else(|| anyhow::anyhow!("nobody who can sign in has the name or email {who}"))?;
+    let password = util::token(20);
+    let hash = auth::hash_password(&password)?;
+    let mut conn = db.conn();
+    let tx = conn.transaction()?;
+    save_password(&tx, &p.id, &hash)?;
+    tx.execute(
+        "INSERT INTO audit (at, actor_name, actor_kind, action, target) VALUES (?1, 'tugport', 'system', 'user.reset_password', ?2)",
+        params![util::now(), p.name],
+    )?;
+    tx.commit()?;
+    Ok(PasswordReset { name: p.name, password, totp: p.totp_secret.is_some() })
+}
+
 pub async fn login(State(app): State<AppState>, ClientIp(ip): ClientIp, headers: HeaderMap, Json(b): Json<LoginBody>) -> ApiResult<impl IntoResponse> {
     let from = format!("login:{}", ip.map(|i| i.to_string()).unwrap_or_default());
     throttle(&from, 20)?;
-    let row: Option<(String, Option<String>, Option<Vec<u8>>)> = app.db.row(
-        "SELECT id, password_hash, totp_secret FROM users WHERE kind = 'human' AND disabled = 0 AND (name = ?1 OR email = ?1) ORDER BY name = ?1 DESC LIMIT 1",
-        [b.name.trim()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let verified = match row {
-        Some((id, hash, totp_secret)) => password_ok(b.password, hash).await.then_some((id, totp_secret)),
+    let verified = match find_person(&app.db, b.name.trim())? {
+        Some(p) => password_ok(b.password, p.password_hash).await.then_some((p.id, p.totp_secret)),
         None => None,
     };
     let Some((id, totp_secret)) = verified else {
@@ -438,8 +480,11 @@ pub async fn update_user(State(app): State<AppState>, a: Auth, Path(id): Path<St
     // A stolen session or key must not be enough to take the account over for good.
     if own && b.password.is_some() {
         let hash: Option<String> = app.db.conn().query_row("SELECT password_hash FROM users WHERE id = ?1", [&id], |r| r.get(0))?;
-        if !password_ok(b.current_password.unwrap_or_default(), hash).await {
+        let Some(current) = b.current_password else {
             return Err(ApiError::forbidden("send your current password (current_password) to change it"));
+        };
+        if !password_ok(current, hash).await {
+            return Err(ApiError::forbidden("the current password is wrong"));
         }
     }
     let password_hash = match b.password {
@@ -455,8 +500,7 @@ pub async fn update_user(State(app): State<AppState>, a: Auth, Path(id): Path<St
             }
         }
         if let Some(h) = &password_hash {
-            tx.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2 AND kind = 'human'", params![h, id])?;
-            tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
+            save_password(&tx, &id, h)?;
         }
         if let Some(d) = b.disabled {
             tx.execute("UPDATE users SET disabled = ?1 WHERE id = ?2 AND is_owner = 0", params![d, id])?;
@@ -807,10 +851,12 @@ pub async fn update_apply(State(app): State<AppState>, Owner(a): Owner) -> ApiRe
 
 #[cfg(test)]
 mod tests {
-    use super::{UpdateUserBody, cleanup_patched, require_housekeeping};
+    use super::{UpdateUserBody, cleanup_patched, require_housekeeping, reset_password};
     use crate::api::Auth;
     use crate::app::Settings;
-    use crate::auth::{Principal, Role, UserKind};
+    use crate::auth::{self, Principal, Role, UserKind};
+    use crate::db::Db;
+    use rusqlite::params;
     use serde_json::json;
 
     #[test]
@@ -861,6 +907,33 @@ mod tests {
         assert!(cleanup_patched(low_on, &json!({ "log_cleanup": { "enabled": false } })).is_ok());
         assert!(cleanup_patched(cur, &json!({ "docker_cleanup": { "interval_hours": 12 } })).unwrap().docker_cleanup.interval_hours == 12);
         assert_eq!(cleanup_patched(next, &json!({ "log_cleanup": { "max_days": null } })).unwrap().log_cleanup.max_days, None);
+    }
+
+    #[test]
+    fn reset_password_replaces_it_and_ends_sessions() {
+        let db = Db::memory().unwrap();
+        for (id, kind, name, email, disabled) in
+            [("1", "human", "nikita", Some("n@example.com"), 0), ("2", "human", "gone", None, 1), ("3", "agent", "bot", None, 0)]
+        {
+            db.exec(
+                "INSERT INTO users (id, kind, name, email, password_hash, disabled, created_at) VALUES (?1, ?2, ?3, ?4, 'old', ?5, 0)",
+                params![id, kind, name, email, disabled],
+            )
+            .unwrap();
+            auth::create_session(&db, id, None, None).unwrap();
+        }
+        let hash = || db.row("SELECT password_hash FROM users WHERE id = '1'", [], |r| r.get::<_, String>(0)).unwrap().unwrap();
+        let sessions = || db.rows("SELECT user_id FROM sessions ORDER BY user_id", [], |r| r.get::<_, String>(0)).unwrap();
+        for who in ["gone", "bot", "nobody", ""] {
+            assert!(reset_password(&db, who).is_err(), "{who}");
+        }
+        assert_eq!((hash().as_str(), sessions().len()), ("old", 3));
+        let first = reset_password(&db, " nikita ").unwrap();
+        assert!(first.name == "nikita" && !first.totp && auth::verify_password(&first.password, &hash()));
+        assert_eq!(sessions(), ["2", "3"]);
+        let second = reset_password(&db, "n@example.com").unwrap();
+        assert!(auth::verify_password(&second.password, &hash()) && !auth::verify_password(&first.password, &hash()));
+        assert_eq!(db.rows("SELECT target FROM audit WHERE action = 'user.reset_password'", [], |r| r.get::<_, String>(0)).unwrap(), ["nikita", "nikita"]);
     }
 
     #[test]

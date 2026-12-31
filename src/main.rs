@@ -74,6 +74,11 @@ enum Cmd {
     Node,
     /// Print a one-time link for creating the owner account.
     SetupLink,
+    /// Give a person a new random password and print it, for an owner who is locked out.
+    ResetPassword {
+        /// The name or email they sign in with.
+        name: String,
+    },
     /// Restore the master key from its recovery key after a reinstall. Without KEY it is read
     /// from standard input, which keeps it out of the shell history.
     Recover { key: Option<String> },
@@ -146,6 +151,16 @@ fn main() -> Result<()> {
             match setup_link(&db)? {
                 Some(link) => println!("Open {link} to create the owner account."),
                 None => println!("Setup is already done."),
+            }
+            Ok(())
+        }
+        Cmd::ResetPassword { name } => {
+            let db = db::Db::open(&paths::Paths::from_env().db())?;
+            let r = api::access::reset_password(&db, &name)?;
+            println!("The new password for {} is {}", r.name, r.password);
+            println!("Every earlier session is signed out. Sign in, then pick your own password in the account menu.");
+            if r.totp {
+                println!("Two-factor sign-in is still on, so signing in also asks for a code.");
             }
             Ok(())
         }

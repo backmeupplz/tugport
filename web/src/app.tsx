@@ -1,9 +1,9 @@
 import type { ComponentChildren, ComponentType } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { ApiError, MeContext, canSeeServers, clearCache, del, get, onUnauthorized, post, put, startEvents, stopEvents, useApi, useNodes, type Me } from "./api";
+import { ApiError, MeContext, canSeeServers, clearCache, del, get, onUnauthorized, patch, post, put, startEvents, stopEvents, useApi, useNodes, type Me } from "./api";
 import { useUrl } from "./router";
 import { Icon, type IconName } from "./icons";
-import { CodeBlock, CodeInput, Empty, ErrorBox, Feedback, Field, Modal, Page, Toasts, toast, useDialog, useStoredChoice, useSubmit } from "./ui";
+import { CodeBlock, CodeInput, Empty, ErrorBox, Feedback, Field, Input, Modal, Page, Toasts, toast, useDialog, useForm, useStoredChoice, useSubmit } from "./ui";
 import { copyText, matchPath } from "./util";
 import { Access, Audit, NewAgent, NewPerson, UserPage } from "./pages/access";
 import { Actions } from "./pages/actions";
@@ -161,12 +161,13 @@ function ServerAddress(props: { compact: boolean }) {
   );
 }
 
-function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => void }) {
+function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => Promise<void> }) {
   const { me } = props;
   const url = useUrl();
   const [drawer, setDrawer] = useState(false);
   const [collapsed, toggleCollapsed] = useCollapsed();
   const [twofa, setTwofa] = useState(false);
+  const [password, setPassword] = useState(false);
   const [theme, setTheme] = useTheme();
   const about = useApi<{ version: string; commit: string }>("/about").data;
   const path = url.split("?")[0];
@@ -231,7 +232,7 @@ function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => vo
           {!compact && "Feedback"}
         </Feedback>
       </div>
-      <Account me={me} compact={compact} theme={theme} setTheme={setTheme} openTwofa={() => setTwofa(true)} signOut={props.signOut} />
+      <Account me={me} compact={compact} theme={theme} setTheme={setTheme} openTwofa={() => setTwofa(true)} openPassword={() => setPassword(true)} signOut={props.signOut} />
     </div>
   );
 
@@ -264,6 +265,7 @@ function Shell(props: { me: Me; reloadMe: () => Promise<void>; signOut: () => vo
         </main>
       </div>
       <TwoFactor open={twofa} onClose={() => setTwofa(false)} me={me} reloadMe={props.reloadMe} />
+      <ChangePassword open={password} onClose={() => setPassword(false)} me={me} signOut={props.signOut} />
       <Toasts />
     </div>
   );
@@ -290,9 +292,9 @@ function Drawer(props: { open: boolean; onClose: () => void; children: Component
 
 /**
  * Who is signed in, with a menu (a popover, so it closes on Escape or an outside click) for
- * two-factor sign-in, the theme and signing out.
+ * the password, two-factor sign-in, the theme and signing out.
  */
-function Account(props: { me: Me; compact: boolean; theme: Theme; setTheme: (t: Theme) => void; openTwofa: () => void; signOut: () => void }) {
+function Account(props: { me: Me; compact: boolean; theme: Theme; setTheme: (t: Theme) => void; openTwofa: () => void; openPassword: () => void; signOut: () => void }) {
   const { principal } = props.me;
   const menu = useRef<HTMLDivElement>(null);
   const item = "flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left hover:bg-raised";
@@ -329,11 +331,17 @@ function Account(props: { me: Me; compact: boolean; theme: Theme; setTheme: (t: 
         class="fixed top-auto right-auto bottom-[4.5rem] left-3 m-0 w-56 rounded-xl border border-line bg-surface p-1.5 text-text shadow-2xl"
       >
         {principal.kind === "human" && (
-          <button type="button" class={item} onClick={run(props.openTwofa)}>
-            <Icon name="shield" class="size-4 text-dim" />
-            <span class="flex-1">Two-factor sign-in</span>
-            <span class="text-xs text-muted">{props.me.totp ? "On" : "Off"}</span>
-          </button>
+          <>
+            <button type="button" class={item} onClick={run(props.openPassword)}>
+              <Icon name="key" class="size-4 text-dim" />
+              Change password
+            </button>
+            <button type="button" class={item} onClick={run(props.openTwofa)}>
+              <Icon name="shield" class="size-4 text-dim" />
+              <span class="flex-1">Two-factor sign-in</span>
+              <span class="text-xs text-muted">{props.me.totp ? "On" : "Off"}</span>
+            </button>
+          </>
         )}
         <div role="group" aria-label="Theme" class="my-1 grid grid-cols-3 gap-1 rounded-lg bg-raised p-1">
           {THEMES.map(([t, label, icon]) => (
@@ -372,6 +380,37 @@ function NotFound() {
         This page does not exist, or you do not have access to it.
       </Empty>
     </Page>
+  );
+}
+
+function ChangePassword(props: { open: boolean; onClose: () => void; me: Me; signOut: () => Promise<void> }) {
+  const { f, bind, reset } = useForm({ current: "", next: "", again: "" });
+  const close = () => {
+    reset();
+    s.setError("");
+    props.onClose();
+  };
+  const s = useSubmit(async () => {
+    if (f.next !== f.again) throw new Error("the new passwords do not match");
+    await patch(`/users/${props.me.principal.user_id}`, { password: f.next, current_password: f.current });
+    // The server ended every session, this one included.
+    await props.signOut();
+  });
+  return (
+    <Modal open={props.open} onClose={close} title="Change password">
+      <form class="space-y-4" onSubmit={s.submit}>
+        <p class="text-dim">This signs you out everywhere, including here. Then sign in with the new password. Your API keys keep working.</p>
+        {/* Tells password managers whose password this is. */}
+        <input type="text" autoComplete="username" value={props.me.principal.name} readOnly hidden />
+        <Input label="Current password" type="password" required autoComplete="current-password" {...bind("current")} />
+        <Input label="New password" hint="Use at least 10 characters." type="password" required minLength={10} autoComplete="new-password" {...bind("next")} />
+        <Input label="New password again" type="password" required autoComplete="new-password" {...bind("again")} />
+        <ErrorBox error={s.error} />
+        <button class="btn btn-primary" disabled={s.busy}>
+          Change password
+        </button>
+      </form>
+    </Modal>
   );
 }
 

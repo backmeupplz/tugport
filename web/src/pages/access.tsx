@@ -408,6 +408,7 @@ export function UserPage(props: { id?: string }) {
       {!owner && <AccessTabs current="people" />}
       <div class="max-w-4xl space-y-6">
         {editable && projects.data && <EditAccess key={u.id} user={u} projects={projects.data.projects} onSaved={r.reload} />}
+        {editable && u.kind === "human" && <ResetPassword key={`password-${u.id}`} user={u} />}
         {u.is_owner && <Note>The owner can do everything, so there is no access to set.</Note>}
         <Keys user={u} self={self} />
       </div>
@@ -430,6 +431,38 @@ function EditAccess(props: { user: User; projects: Project[]; onSaved: () => voi
         <ErrorBox error={s.error} />
         <button class="btn btn-primary" disabled={s.busy}>
           Save access
+        </button>
+      </form>
+    </Card>
+  );
+}
+
+function ResetPassword(props: { user: User }) {
+  const { f, bind, reset } = useForm({ password: "" });
+  const s = useSubmit(async () => {
+    await patch(`/users/${props.user.id}`, { password: f.password });
+    toast(`${props.user.name} has a new password.`);
+    reset();
+  });
+  return (
+    <Card title="Reset password">
+      <form class="space-y-4" onSubmit={s.submit}>
+        <p class="text-dim">
+          This signs {props.user.name} out everywhere. They can pick their own password afterwards in the account menu.
+        </p>
+        <Input
+          label="New password"
+          hint="Use at least 10 characters, and share it through a safe channel."
+          type="password"
+          required
+          minLength={10}
+          autoComplete="new-password"
+          fieldClass="max-w-sm"
+          {...bind("password")}
+        />
+        <ErrorBox error={s.error} />
+        <button class="btn btn-primary" disabled={s.busy}>
+          Reset password
         </button>
       </form>
     </Card>
